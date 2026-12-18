@@ -17,16 +17,26 @@ RUN "$DANIEL_VENV/bin/python" -m pip install --no-cache-dir \
       torch==2.10.0+cu128 torchvision==0.25.0+cu128 \
       --index-url https://download.pytorch.org/whl/cu128
 COPY docker/requirements-vision.txt /opt/daniel/requirements-vision.txt
+COPY docker/requirements-cups-vision.txt /opt/daniel/requirements-cups-vision.txt
+COPY docker/cups-models.json /opt/daniel/cups-models.json
+COPY docker/setup_cups_models.py /opt/daniel/setup_cups_models.py
 RUN "$DANIEL_VENV/bin/python" -m pip install --no-cache-dir -r /opt/daniel/requirements-vision.txt \
+    && "$DANIEL_VENV/bin/python" -m pip install --no-cache-dir -r /opt/daniel/requirements-cups-vision.txt \
+    && "$DANIEL_VENV/bin/python" /opt/daniel/setup_cups_models.py \
+       --directory /opt/daniel/cup-sources --sources segment-anything dinov2 Cutie \
+    && "$DANIEL_VENV/bin/python" -c 'import site; from pathlib import Path; Path(site.getsitepackages()[0], "daniel-cup-sources.pth").write_text("/opt/daniel/cup-sources/segment-anything\n/opt/daniel/cup-sources/dinov2\n/opt/daniel/cup-sources/Cutie\n")' \
     && "$DANIEL_VENV/bin/python" -m pip check \
     && "$DANIEL_VENV/bin/python" -c 'import torch; from transformers import Sam2Model, Sam2Processor; assert torch.version.cuda == "12.8"' \
+    && "$DANIEL_VENV/bin/python" -c 'from segment_anything import SamAutomaticMaskGenerator; from cutie.inference.inference_core import InferenceCore; from dinov2.hub.backbones import dinov2_vits14_reg' \
     && mkdir -p /opt/daniel/manifests \
     && "$DANIEL_VENV/bin/python" -m pip freeze > /opt/daniel/manifests/vision-python.txt
 COPY docker/create-user.sh /usr/local/lib/daniel/create-user.sh
 COPY docker/entrypoint.sh /usr/local/bin/daniel-entrypoint
 RUN bash /usr/local/lib/daniel/create-user.sh "$HOST_UID" "$HOST_GID" \
     && chmod 0755 /usr/local/bin/daniel-entrypoint
-ENV HOME=/home/daniel PATH=/opt/daniel/vision/bin:$PATH
+ENV HOME=/home/daniel PATH=/opt/daniel/vision/bin:$PATH \
+    DANIEL_CUP_SOURCE_DIR=/opt/daniel/cup-sources \
+    DANIEL_CUP_MODEL_DIR=/home/daniel/.cache/cups/models
 WORKDIR /workspace/daniel_ws
 USER daniel
 ENTRYPOINT ["/usr/local/bin/daniel-entrypoint"]

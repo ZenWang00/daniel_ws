@@ -3,4 +3,5 @@ __pycache__/
 .ws/
 .env
 .env.*
+!.env.cups.example
 !.env.pencil-mugs.example

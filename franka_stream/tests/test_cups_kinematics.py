@@ -1,0 +1,85 @@
+from pathlib import Path
+import os
+import sys
+
+import numpy as np
+import pytest
+from scipy.spatial.transform import Rotation
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from cups.kinematics import hand_grasp_poses, matrix, vector, Validator, InvalidGrasp
+
+
+def test_graspnet_axes_and_actual_tool_transform_map_fingertip_center():
+    center = np.array([.45,.1,.3])
+    rotation = Rotation.from_euler("xyz", [.1,-.3,.2]).as_matrix()
+    ftcp = np.eye(4); ftcp[:3,:3] = Rotation.from_euler("z", -45, degrees=True).as_matrix(); ftcp[2,3]=.1034
+    ftee = np.eye(4); ftee[:3,:3] = Rotation.from_euler("xyz", [.05,.1,-.4]).as_matrix(); ftee[:3,3]=[.01,.02,.08]
+    pre, close = hand_grasp_poses(center,rotation,.02,ftcp,ftee)
+    close_tcp = matrix(close) @ np.linalg.inv(ftee) @ ftcp
+    pre_tcp = matrix(pre) @ np.linalg.inv(ftee) @ ftcp
+    np.testing.assert_allclose(close_tcp[:3,3],center+.02*rotation[:,0],atol=1e-13)
+    np.testing.assert_allclose(close_tcp[:3,2],rotation[:,0],atol=1e-13)
+    np.testing.assert_allclose(close_tcp[:3,1],rotation[:,1],atol=1e-13)
+    np.testing.assert_allclose(close_tcp[:3,0],-rotation[:,2],atol=1e-13)
+    np.testing.assert_allclose(close_tcp[:3,3]-pre_tcp[:3,3],.07*rotation[:,0],atol=1e-13)
+
+
+@pytest.mark.parametrize("depth,rotation", [(0,np.eye(3)),(.02,np.zeros((3,3))),(.02,np.diag([-1,1,1]))])
+def test_invalid_geometry_never_becomes_an_ee_target(depth,rotation):
+    with pytest.raises(InvalidGrasp): hand_grasp_poses([.4,0,.3],rotation,depth,np.eye(4),np.eye(4))
+
+
+@pytest.fixture
+def real_model():
+    pin = pytest.importorskip("pinocchio")
+    paths = [os.environ.get("DANIEL_CUPS_URDF", ""), "/opt/daniel/fr3_hand.urdf", "/tmp/daniel-cups-fr3-model/fr3_hand.urdf"]
+    path = next((p for p in paths if p and Path(p).is_file()), None)
+    if path is None:
+        pytest.skip("Pinned FR3 Hand URDF not installed; run these integration checks in runtime image")
+    model = pin.buildModelFromUrdf(path)
+    q = pin.neutral(model)
+    arm = [0,-.3,0,-1.8,0,1.5,.7]
+    for i,value in enumerate(arm,1): q[model.joints[model.getJointId(f"fr3_joint{i}")].idx_q] = value
+    for i in (1,2): q[model.joints[model.getJointId(f"fr3_finger_joint{i}")].idx_q] = .04
+    data = model.createData(); pin.framesForwardKinematics(model,data,q)
+    flange = data.oMf[model.getFrameId("fr3_link8")].homogeneous.copy()
+    tcp = data.oMf[model.getFrameId("fr3_hand_tcp")].homogeneous.copy()
+    snapshot = dict(q=arm,pose=vector(tcp),F_T_EE=np.linalg.inv(flange)@tcp,frame="fr3_link0",age=0.)
+    return path,snapshot
+
+
+def test_pinned_model_fk_and_deterministic_actual_joint_seeded_ik(real_model):
+    path,snapshot = real_model
+    v = Validator(snapshot, [-1,-1,-.5], [1,1,2], path)
+    assert v.opening == pytest.approx(.08)
+    assert v.f_t_tcp[2,3] == pytest.approx(.1034)
+    pre = snapshot["pose"].copy(); pre[0] -= .02
+    close = snapshot["pose"].copy(); close[2] += .01
+    first = v.validate(.03,pre,close)
+    second = v.validate(.03,pre,close)
+    assert first == second
+    assert first["pregrasp"]["position_error_m"] <= .005
+    assert first["closure"]["position_error_m"] <= .005
+    assert len(first["closure"]["q"]) == 7
+
+
+def test_ik_accepts_original_five_mm_tolerance_at_actual_ee(real_model):
+    path,snapshot = real_model
+    v = Validator(snapshot, [-1,-1,-.5], [1,1,2], path)
+    pose = snapshot["pose"].copy(); pose[0] += .004
+    report = v.validate(.03,pose,pose)
+    assert report["pregrasp"]["position_error_m"] == pytest.approx(.004)
+    np.testing.assert_allclose(report["pregrasp"]["q"],snapshot["q"])
+
+
+def test_pinned_model_refuses_inconsistent_actual_pose_and_unreachable_grasp(real_model):
+    path,snapshot = real_model
+    bad = dict(snapshot); bad["pose"] = snapshot["pose"].copy(); bad["pose"][0] += .1
+    with pytest.raises(InvalidGrasp,match="mismatch"): Validator(bad,[-1,-1,-1],[1,1,2],path)
+    v = Validator(snapshot,[-1,-1,-1],[1,1,2],path)
+    with pytest.raises(InvalidGrasp,match="width"): v.validate(.09,snapshot["pose"],snapshot["pose"])
+    outside = snapshot["pose"].copy(); outside[0]=3.
+    with pytest.raises(InvalidGrasp,match="workspace"): v.validate(.03,outside,outside)
+    unreachable = snapshot["pose"].copy(); unreachable[:3]=[.9,.9,1.9]
+    with pytest.raises(InvalidGrasp,match="IK"): v.validate(.03,unreachable,unreachable)

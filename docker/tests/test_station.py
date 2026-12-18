@@ -210,7 +210,7 @@ class StationTests(unittest.TestCase):
             with patch.object(station, 'make_environment', return_value={'DANIEL_CACHE_DIR': folder}), \
                  patch.object(station.subprocess, 'call', return_value=0) as launch:
                 self.assertEqual(station.main(['build']), 0)
-            self.assertEqual(launch.call_args.args[0][-4:], ['build', 'runtime', 'vision', 'offline'])
+            self.assertEqual(launch.call_args.args[0][-5:], ['build', 'runtime', 'vision', 'offline', 'grasp'])
 
     def test_build_reports_downloaded_txt_filename_before_launch(self):
         with tempfile.TemporaryDirectory() as folder:

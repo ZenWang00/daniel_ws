@@ -86,7 +86,13 @@ python3 docker/station.py client python franka_stream/franka_client.py pose
 SSH 和 Desk 在 station 宿主机上沿用 `franka_stream/franka.sh`；
 ROS 客户端在 Docker 中运行。SSH 私钥不需要放进镜像。
 
-## 使用环境
+## 抓杯实验
+
+原三杯共享控制流程已接入 D405/Franka，并支持单杯和多杯。
+更新后构建 `runtime vision grasp`，用 `station.py cups` 预览，`--live` 执行。
+完整的模型准备、检查和启动命令见 [抓杯实验说明](franka_stream/Cups-README.md)。
+
+## 其他环境入口
 
 ```bash
 python3 docker/station.py run runtime

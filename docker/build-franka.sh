@@ -72,6 +72,24 @@ CMAKE_BUILD_PARALLEL_LEVEL="$BUILD_JOBS" colcon build --merge-install \
 set +u
 source /opt/daniel/franka_ws/install/setup.bash
 set -u
+# The planning model uses the same fixed FR3/Hand description as this image.
+# It is only a model export; no driver or hardware is started here.
+xacro /opt/daniel/franka_ws/install/share/franka_description/robots/fr3/fr3.urdf.xacro \
+  hand:=true ee_id:=franka_hand include_self_collision_geometry:=false \
+  > /opt/daniel/fr3_hand.urdf
+/opt/daniel/runtime/bin/python - <<'PY'
+import hashlib
+from pathlib import Path
+import xml.etree.ElementTree as ET
+import pinocchio
+path = Path('/opt/daniel/fr3_hand.urdf')
+links = {element.get('name') for element in ET.parse(path).findall('link')}
+required = {'fr3_link0', 'fr3_link8', 'fr3_hand', 'fr3_hand_tcp', 'fr3_leftfinger', 'fr3_rightfinger'}
+assert required <= links, required - links
+model = pinocchio.buildModelFromUrdf(str(path))
+assert model.nq == 9, model.nq
+path.with_suffix('.urdf.sha256').write_text(hashlib.sha256(path.read_bytes()).hexdigest() + '\n')
+PY
 cmake -S /opt/daniel/reader -B /opt/daniel/reader/build \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/daniel
 cmake --build /opt/daniel/reader/build --parallel "$BUILD_JOBS"

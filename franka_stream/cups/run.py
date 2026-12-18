@@ -1,0 +1,385 @@
+"""D405 cup experiment. Preview is default; --live enables LB/A execution."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import sys
+import time
+
+import numpy as np
+
+from . import BASELINE_COMMIT
+from .camera import D405
+from .display import render, input_mapping
+from .input import CupPad, InputGate
+from .ipc import WorkerClient, atomic_json
+
+
+def load_api_config(path=None):
+    keys = ('OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CUPS_MODEL')
+    values = {}
+    if path:
+        for line in Path(path).read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith('#'):
+                continue
+            key, sep, value = line.partition('=')
+            if not sep or key.strip() not in keys:
+                raise ValueError('Cup API config accepts only OPENAI_API_KEY, OPENAI_BASE_URL, CUPS_MODEL')
+            values[key.strip()] = value.strip().strip('\"\'')
+    values.update({key: os.environ[key] for key in keys if os.environ.get(key)})
+    return values
+
+
+def frame_payload(frame, **extra):
+    return dict(frame_id=frame['frame_id'], captured_at=frame['captured_at'], **extra)
+
+
+def observation(frame, response, ids):
+    """Bind masks/points to their exact source snapshot, never the newest RGB-D."""
+    p, a = response['payload'], response['arrays']
+    if (p['frame_id'] != frame['frame_id'] or p['captured_at'] != frame['captured_at']
+            or p['ids'] != list(ids)):
+        raise ValueError('Vision returned a different frame, capture time or keypoint identity')
+    if (a['points'].shape != (len(ids), 3) or a['masks'].dtype != bool
+            or a['masks'].shape != (len(ids), *frame['arrays']['depth'].shape)):
+        raise ValueError('Tracking result dimensions do not match its RGB-D frame')
+    return dict(frame=frame, points=a['points'], masks=a['masks'])
+
+
+def usable_observation(sample):
+    valid_depth = np.isfinite(sample['frame']['arrays']['depth']) & (sample['frame']['arrays']['depth'] > 0)
+    return (np.isfinite(sample['points']).all()
+            and all(np.any(mask & valid_depth) for mask in sample['masks']))
+
+
+class Experiment:
+    def __init__(self, args):
+        self.args = args
+        self.directory = Path(args.session)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.camera = self.robot = self.pad = None
+        self.vision = WorkerClient(self.directory, 'vision', timeout=240)
+        self.grasp = WorkerClient(self.directory, 'grasp', timeout=120)
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='cup-preparation')
+        self.last_render = 0.
+        self.ids, self.names, self.weights, self.grasps = [], [], [], []
+        self.sample = self.controller = self.handle = None
+        self.status = 'Starting'
+        self.result = {}
+        self.closed = False
+        self.events = (self.directory/'events.jsonl').open('a', buffering=1)
+        self.attempt = 0
+        self.mapping = None
+        self.last_logged = None
+        self.bounds_min = np.asarray(args.bounds_min, dtype=float)
+        self.bounds_max = np.asarray(args.bounds_max, dtype=float)
+        if np.any(self.bounds_min >= self.bounds_max):
+            raise ValueError('Invalid workspace bounds')
+
+    def log(self, event, **fields):
+        def numeric(value):
+            if isinstance(value, np.ndarray):
+                return value.tolist()
+            if isinstance(value, np.generic):
+                return value.item()
+            raise TypeError(type(value).__name__)
+        self.events.write(json.dumps(dict(time=time.monotonic(), event=event, **fields),
+                                     default=numeric, allow_nan=False)+'\n')
+
+    def show(self, frame, state=None):
+        import cv2
+        if self.args.headless or time.monotonic()-self.last_render < 1/15:
+            return
+        self.last_render = time.monotonic()
+        result = self.result
+        image = render(frame, ids=self.ids, points=None if self.sample is None else self.sample['points'],
+                       grasps=self.grasps, confidence=result.get('confidence'), selected=result.get('selected'),
+                       locked=result.get('locked'), phase=result.get('phase', 'preparing'),
+                       live=self.args.live, enabled=bool(state and state['enabled']), status=self.status,
+                       tracking_age=None if self.sample is None else time.monotonic()-self.sample['frame']['captured_at'],
+                       mapping=self.mapping)
+        cv2.imshow('Daniel | Franka cups | D405', image)
+        if cv2.waitKey(1) & 0xff in (ord('q'), 27):
+            raise KeyboardInterrupt
+
+    def wait(self, poll, status, timeout=240):
+        self.status = status
+        print(status, flush=True)
+        deadline = time.monotonic()+timeout
+        while True:
+            result = poll()
+            if result is not None:
+                return result
+            if time.monotonic() > deadline:
+                raise TimeoutError(status)
+            state = self.pad.read() if self.pad is not None else None
+            frame = self.camera.latest() if self.camera is not None else None
+            if frame is not None:
+                self.show(frame, state)
+            time.sleep(.015)
+
+    def exchange(self, client, op, payload=None, arrays=None, status=None):
+        client.submit(op, payload, arrays)
+        return self.wait(client.poll, status or op)
+
+    def future(self, function, *args, status):
+        pending = self.pool.submit(function, *args)
+        return self.wait(lambda: pending.result() if pending.done() else None, status)
+
+    def startup(self):
+        from .robot import Robot
+        from .kinematics import Validator
+        self.camera = D405(self.args.calibration)
+        self.camera.start()
+        self.pad = CupPad(self.args.device).__enter__()
+        self.robot = Robot(live=self.args.live)
+        frame = self.wait(self.camera.latest, 'Waiting for D405 RGB-D', timeout=15)
+        self.mapping = input_mapping(frame['arrays']['T_base_camera'])
+        snapshot = self.robot.snapshot()
+        self.validator = Validator(snapshot, self.bounds_min, self.bounds_max)
+        manifest_bytes = (Path(__file__).resolve().parents[2]/'docker/cups-models.json').read_bytes()
+        model_manifest = json.loads(manifest_bytes)
+        atomic_json(self.directory/'session.json', dict(baseline_commit=BASELINE_COMMIT, task='抓取杯子',
+                    mode='check' if self.args.check else ('live' if self.args.live else 'preview'),
+                    camera=self.camera.manifest, cups_fixed_per_attempt=True,
+                    bounds_min=self.bounds_min.tolist(), bounds_max=self.bounds_max.tolist(),
+                    urdf_sha256=self.validator.urdf_sha256,
+                    expected_model_manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
+                    model_sources=model_manifest['sources'], expected_models=model_manifest['models'],
+                    input_mapping_base_xy=self.mapping.tolist()))
+        self.log('startup', robot_frame=snapshot['frame'], calibration=self.camera.manifest,
+                 gamepad=self.pad.name, fk_errors=self.validator.fk_errors)
+        return frame
+
+    def check(self, frame):
+        checks = {}
+        interfaces = self.robot.interfaces()
+        if not interfaces['ready']:
+            atomic_json(self.directory/'checks.json', dict(passed=False, interfaces=interfaces,
+                                                         robot_commands_sent=False))
+            raise RuntimeError('Required ROS/gripper interfaces are not ready: ' + json.dumps(interfaces))
+        checks['interfaces'] = interfaces
+        for name, client in [('vision', self.vision), ('grasp', self.grasp)]:
+            checks[name] = self.exchange(client, 'check', status=f'Checking {name} models and CUDA')['payload']
+        config = dict(bounds_min=self.bounds_min.tolist(), bounds_max=self.bounds_max.tolist())
+        proposal = self.exchange(self.vision, 'propose', frame_payload(frame, config=config), frame['arrays'],
+                                 'Checking actual SAM/DINO proposal on D405')
+        members = proposal['payload']['mask_members']
+        mask, keys = next(((int(mask), keys) for mask, keys in members.items() if keys), (None, None))
+        if mask is None:
+            raise RuntimeError('No valid-depth mask/keypoint available for actual tracking check')
+        chosen = [keys[0]]
+        self.exchange(self.vision, 'initialize', frame_payload(frame, ids=chosen, mask_ids=[mask]),
+                      status='Initializing one observed mask for tracking check')
+        newer = self.wait(lambda: (f if (f := self.camera.latest()) is not None
+                                   and f['frame_id'] > frame['frame_id'] else None), 'Waiting for next RGB-D')
+        tracked = self.exchange(self.vision, 'track', frame_payload(newer), newer['arrays'],
+                                'Checking actual Cutie/DINO tracking')
+        sample = observation(newer, tracked, chosen)
+        from .grasp_selection import build_cloud
+        cloud, context = build_cloud(newer['arrays'], sample['masks'], self.bounds_min, self.bounds_max)
+        detected = self.exchange(self.grasp, 'detect', frame_payload(newer), dict(cloud=cloud),
+                                 'Checking full GraspNet inference')
+        self.validate_detection(newer, detected)
+        rows = detected['arrays']['rows']
+        checks.update(camera=self.camera.manifest, robot_fk=self.validator.fk_errors,
+                      tracked_ids=chosen, grasp_rows=int(len(rows)), cloud=context,
+                      robot_commands_sent=False, physical_grasp_validated=False)
+        atomic_json(self.directory/'checks.json', checks)
+        print(json.dumps(checks, indent=2), flush=True)
+
+    def prepare(self, sample, rows):
+        from .grasp_selection import select_grasps
+        from .kinematics import Validator
+        # Re-read actual q/F_T_EE immediately before checking endpoint reachability.
+        validator = Validator(self.robot.snapshot(), self.bounds_min, self.bounds_max)
+        grasps = select_grasps(rows, sample['frame']['arrays'], sample['masks'], self.ids,
+                              sample['points'], validator, object_names=self.names)
+        return grasps
+
+    @staticmethod
+    def validate_detection(frame, detected):
+        if any(detected['payload'].get(k) != frame[k] for k in ('frame_id', 'captured_at')):
+            raise ValueError('GraspNet result belongs to a different source snapshot')
+
+    def begin_detection(self, sample):
+        from .grasp_selection import build_cloud
+        if not usable_observation(sample):
+            raise ValueError('Every original cup needs a valid point and mask/depth before grasp generation')
+        cloud, context = build_cloud(sample['frame']['arrays'], sample['masks'], self.bounds_min, self.bounds_max)
+        self.grasp.submit('detect', frame_payload(sample['frame']), dict(cloud=cloud))
+        self.status = 'Generating fixed grasps for this attempt'
+        self.log('detection_started', frame_id=sample['frame']['frame_id'], context=context)
+
+    def install_grasps(self, sample, grasps):
+        from .control import Controller
+        if self.controller is None:
+            self.controller = Controller(grasps, self.weights, sample['frame']['arrays']['T_base_camera'][:3, 0],
+                                         ensure_open=self.args.live)
+            self.pad.gate = InputGate()
+        else:
+            self.controller.complete_retry(grasps, sample['frame']['captured_at'])
+        self.grasps = grasps
+        self.attempt += 1
+        atomic_json(self.directory/f'attempt-{self.attempt}.json', dict(frame_id=sample['frame']['frame_id'],
+                    captured_at=sample['frame']['captured_at'], ids=self.ids, weights=self.weights, grasps=grasps))
+        self.status = 'Ready: release LB, then LB + stick; A within 5 cm of selected grasp'
+        self.log('candidates_ready', attempt=self.attempt, frame_id=sample['frame']['frame_id'])
+
+    def initialize(self, frame):
+        from .semantic import select_cups
+        config = dict(bounds_min=self.bounds_min.tolist(), bounds_max=self.bounds_max.tolist())
+        proposal = self.exchange(self.vision, 'propose', frame_payload(frame, config=config), frame['arrays'],
+                                 'SAM/DINO cup proposals; keep scene stationary during initialization')
+        selected = self.future(select_cups, proposal['payload'], proposal['arrays'], self.directory,
+                               load_api_config(self.args.api_config), status='Selecting cup keypoints and semantic priors')
+        self.ids = [item['keypoint_index'] for item in selected]
+        self.names = [item['object_name'] for item in selected]
+        self.weights = [item['weight'] for item in selected]
+        initialized = self.exchange(self.vision, 'initialize',
+                                    frame_payload(frame, ids=self.ids, mask_ids=[s['mask_id'] for s in selected]),
+                                    status='Initializing persistent cup identities')
+        self.sample = observation(frame, initialized, self.ids)
+        self.begin_detection(self.sample)
+        detected = self.wait(self.grasp.poll, self.status)
+        self.validate_detection(self.sample['frame'], detected)
+        grasps = self.future(self.prepare, self.sample, detected['arrays']['rows'], status='Checking FR3 endpoint IK')
+        self.install_grasps(self.sample, grasps)
+
+    def loop(self):
+        pending_frame = None
+        detection_sample = selection_future = None
+        period = .02
+        previous_tick = None
+        while True:
+            started = time.monotonic()
+            if self.args.live and previous_tick is not None and started-previous_tick > .2:
+                raise RuntimeError('Control loop missed the controller watchdog interval')
+            previous_tick = started
+            state = self.pad.read()
+            snapshot = self.robot.snapshot()
+            if snapshot['age'] > .2:
+                raise RuntimeError('Measured Franka state is stale; stopped sending targets')
+            frame = self.camera.latest()
+            if frame is None or started-frame['captured_at'] > 1.:
+                raise RuntimeError('D405 stream is stale; stopped sending targets')
+            feedback = self.robot.gripper_poll(self.handle) if self.handle is not None else None
+            self.result = self.controller.step(state['stick'], state['a_pressed'] and self.args.live,
+                                                state['enabled'], snapshot, feedback)
+            if self.result['phase'] == 'fault':
+                raise RuntimeError(self.result.get('error') or 'Cup controller fault')
+            command = self.result['gripper']
+            if self.args.live:
+                pose = self.result['pose']
+                if self.result['phase'] == 'approach' and not state['enabled']:
+                    pose = snapshot['pose']
+                if (np.any(pose[:3] < self.bounds_min) or np.any(pose[:3] > self.bounds_max)):
+                    raise RuntimeError('Target is outside the configured Franka workspace')
+                self.robot.send_pose(pose)
+                if command:
+                    if command['kind'] == 'cancel':
+                        if self.handle is not None:
+                            self.robot.gripper_cancel(self.handle)
+                    else:
+                        if self.handle is not None and (feedback is None or feedback['status'] == 'pending'):
+                            raise RuntimeError('Refusing overlapping gripper commands')
+                        self.handle = self.robot.gripper_start(command['kind'], width=command['width'],
+                                                               force=command.get('force', 20.))
+            elif state['a_pressed']:
+                self.log('preview_a', capture_state=self.result['capture_state'], robot_commands_sent=False)
+            event_key = (self.result['phase'], self.result.get('event'), self.result.get('error'))
+            if self.last_logged != event_key:
+                self.log('state', phase=self.result['phase'], transition=self.result.get('event'),
+                         error=self.result.get('error'), selected=self.result['selected'])
+                self.last_logged = event_key
+            self.status = self.result.get('error') or self.result['phase']
+            if self.result['phase'] == 'held_unverified':
+                self.status = 'Gripper reports completion; intended cup identity is unverified'
+            tracked = self.vision.poll()
+            if tracked is not None:
+                self.sample = observation(pending_frame, tracked, self.ids)
+                pending_frame = None
+            detected = self.grasp.poll()
+            if detected is not None:
+                self.validate_detection(detection_sample['frame'], detected)
+                selection_future = self.pool.submit(self.prepare, detection_sample, detected['arrays']['rows'])
+            if selection_future is not None and selection_future.done():
+                self.install_grasps(detection_sample, selection_future.result())
+                detection_sample = selection_future = None
+            if (self.controller.phase == 'waiting_for_vision' and detection_sample is None
+                    and self.sample['frame']['captured_at'] > self.controller.retry_after
+                    and usable_observation(self.sample) and not self.vision.busy):
+                detection_sample = self.sample
+                self.begin_detection(detection_sample)
+            # Grasp generation and continuous tracking share a GPU but never overlap.
+            if (detection_sample is None and not self.vision.busy
+                    and frame['frame_id'] > self.sample['frame']['frame_id']):
+                pending_frame = frame
+                self.vision.submit('track', frame_payload(frame), frame['arrays'])
+            self.show(frame, state)
+            self.camera.latest()  # Surface capture-thread errors even if rendering is disabled.
+            time.sleep(max(0., period-(time.monotonic()-started)))
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        for label, resource in [('robot', self.robot), ('gamepad', self.pad), ('camera', self.camera),
+                                ('vision_ipc', self.vision), ('grasp_ipc', self.grasp)]:
+            if resource is not None:
+                try:
+                    resource.close()
+                except Exception as error:
+                    print(f'Cleanup {label}: {error}', file=sys.stderr, flush=True)
+                    self.log('cleanup_error', resource=label, error=str(error))
+        self.pool.shutdown(wait=False, cancel_futures=True)
+        (self.directory/'stop').touch()
+        self.events.close()
+        if not self.args.headless:
+            import cv2
+            cv2.destroyAllWindows()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--session', required=True)
+    parser.add_argument('--calibration', required=True)
+    parser.add_argument('--api-config')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--live', action='store_true')
+    mode.add_argument('--check', action='store_true')
+    parser.add_argument('--headless', action='store_true')
+    parser.add_argument('--device', default='/dev/input/js0')
+    parser.add_argument('--bounds-min', nargs=3, type=float, default=[0., -.7, .02])
+    parser.add_argument('--bounds-max', nargs=3, type=float, default=[.85, .7, .90])
+    args = parser.parse_args(argv)
+    args.headless = args.headless or args.check
+    def terminate(signum, frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, terminate)
+    experiment = Experiment(args)
+    try:
+        frame = experiment.startup()
+        if args.check:
+            experiment.check(frame)
+        else:
+            experiment.initialize(frame)
+            experiment.loop()
+        return 0
+    except KeyboardInterrupt:
+        print('Cup experiment stopped; no automatic release or recovery.', flush=True)
+        return 130
+    except Exception as error:
+        experiment.log('error', error=f'{type(error).__name__}: {error}')
+        print(f'Cup experiment stopped: {type(error).__name__}: {error}', file=sys.stderr, flush=True)
+        return 1
+    finally:
+        experiment.close()
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

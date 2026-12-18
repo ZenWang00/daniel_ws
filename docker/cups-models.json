@@ -1,0 +1,66 @@
+{
+  "baseline_commit": "7f1d398d5dffbc2bec3932f290ef6993c5c8617e",
+  "sources": [
+    {
+      "name": "segment-anything",
+      "repository": "facebookresearch/segment-anything",
+      "revision": "dca509fe793f601edb92606367a655c15ac00fdf",
+      "sha256": "775a9fa2ea5441a7f532c77a9a193fec21764ef59e008bbdd595fee84e3aaab6"
+    },
+    {
+      "name": "dinov2",
+      "repository": "facebookresearch/dinov2",
+      "revision": "7764ea0f912e53c92e82eb78a2a1631e92725fc8",
+      "sha256": "04276715cddb29d45d05bff3a6fc132224dc27749b279ac98ad2ce4620e20d48"
+    },
+    {
+      "name": "Cutie",
+      "repository": "hkchengrex/Cutie",
+      "revision": "ec5cdd4cf16f75c73ad785a2f96fb97dbad4125a",
+      "sha256": "02cf1f40793fd8f2ee6b955c9c1053914277c0ff35a9a1939a0ab42b1b4d9077"
+    },
+    {
+      "name": "graspnet-baseline",
+      "repository": "graspnet/graspnet-baseline",
+      "revision": "280c215129f759ed8649cb4e89fc5dfee55f4f80",
+      "sha256": "177849327fa21c7271df45421186706050e7fda80f02c8689c055a7c2113d1fc"
+    }
+  ],
+  "models": [
+    {
+      "name": "sam_vit_b_01ec64.pth",
+      "url": "https://dl.fbaipublicfiles.com/segment_anything/sam_vit_b_01ec64.pth",
+      "sha256": "ec2df62732614e57411cdcf32a23ffdf28910380d03139ee0f4fcbe91eb8c912"
+    },
+    {
+      "name": "dinov2_vits14_reg4_pretrain.pth",
+      "url": "https://dl.fbaipublicfiles.com/dinov2/dinov2_vits14/dinov2_vits14_reg4_pretrain.pth",
+      "sha256": "f433177089a681826f849f194ece3bb48f4d63fb38d32fc837e3dc7a4e5641fb"
+    },
+    {
+      "name": "cutie-base-mega.pth",
+      "url": "https://github.com/hkchengrex/Cutie/releases/download/v1.0/cutie-base-mega.pth",
+      "sha256": "9c05402ee36d3a356fb72715d263ba7e1ea06ad3bada48c1306491792da43023"
+    },
+    {
+      "name": "resnet18-5c106cde.pth",
+      "url": "https://download.pytorch.org/models/resnet18-5c106cde.pth",
+      "sha256": "5c106cde386e87d4033832f2996f5493238eda96ccf559d1d62760c4de0613f8"
+    },
+    {
+      "name": "resnet50-19c8e357.pth",
+      "url": "https://download.pytorch.org/models/resnet50-19c8e357.pth",
+      "sha256": "19c8e3572231adff6824a2da93fd67b5986919a2e65f8b6007eab4edee220097"
+    },
+    {
+      "name": "checkpoint-rs.tar",
+      "google_drive_id": "1hd0G8LN6tRpi4742XOTEisbTXNZ-1jmk",
+      "sha256": "60680087c61cba2b6791614fef1519071e294f6dcaf99b3f581bb95f7c51a868"
+    }
+  ],
+  "graspnet_api": {
+    "version": "1.2.11",
+    "url": "https://files.pythonhosted.org/packages/90/1b/a65f5ea9787b226c2f3a9db134b8f4be752ac820429fd01a3b04aca4e0dc/graspnetAPI-1.2.11.tar.gz",
+    "sha256": "54176d87aa3faa1058454bbb03cccef718c1005c3a374addd07925bd8abadc0f"
+  }
+}

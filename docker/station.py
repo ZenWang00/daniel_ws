@@ -16,12 +16,13 @@ import struct
 import subprocess
 import sys
 import tempfile
+from uuid import uuid4
 import xml.etree.ElementTree as ET
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 CONTAINER_ROOT = Path('/workspace/daniel_ws')
-SERVICES = ('runtime', 'vision', 'offline')
+SERVICES = ('runtime', 'vision', 'offline', 'grasp')
 KEYS = {
     'DANIEL_GPU_ID', 'ROS_DOMAIN_ID', 'ROBOT_IP', 'DANIEL_RT_CPUS',
     'DANIEL_WORKER_CPUS', 'DANIEL_RUNTIME_CPUS', 'DANIEL_VISION_CPUS',
@@ -338,6 +339,116 @@ def container_path(path: str) -> str:
         raise ValueError('Input paths must be inside the mounted thesis workspace') from exc
 
 
+def setup_cups(env, *, check=False):
+    """Model preparation has no device mounts and cannot contact the robot."""
+    Path(env['DANIEL_CACHE_DIR']).mkdir(parents=True, exist_ok=True)
+    command = compose_prefix(env) + [
+        'run', '--rm', '--no-deps', '-T', 'vision', 'python',
+        str(CONTAINER_ROOT / 'docker/setup_cups_models.py')]
+    if check:
+        command.append('--check')
+    subprocess.run(command, env=env, check=True)
+
+
+def run_cups(args, env):
+    """Own this session's containers, while keeping ROS and GPU processes separate."""
+    calibration = container_path(args.calibration)
+    if not (ROOT / args.calibration).resolve().is_file():
+        raise ValueError('Calibration file does not exist; place the existing calibration inside this workspace')
+    api_config = None
+    if args.api_config:
+        api_config = container_path(args.api_config)
+        if not (ROOT / args.api_config).resolve().is_file():
+            raise ValueError('The local API configuration file does not exist')
+    route = robot_pc_route(env)
+    # Resolve actual devices and GUI before starting expensive inference workers.
+    runtime_prefix = compose_prefix(env, devices=True, gui=not (args.headless or args.check))
+    worker_prefix = compose_prefix(env)
+    setup_cups(env, check=args.check)
+    profile = write_client_profile(env, route)
+    session_root = ROOT / 'tmp/cups'
+    session_root.mkdir(parents=True, exist_ok=True)
+    session = Path(tempfile.mkdtemp(prefix='session-', dir=session_root))
+    session.chmod(0o700)
+    mounted_session = container_path(str(session))
+    token = uuid4().hex[:12]
+    names = []
+    processes = []
+    logs = []
+    runtime = None
+    print(f'[daniel-cups] {"LIVE (LB/A required)" if args.live else "CHECK" if args.check else "PREVIEW"}; logs: {session}', flush=True)
+    try:
+        for service in ('vision', 'grasp'):
+            name = f'daniel-cups-{token}-{service}'
+            names.append(name)
+            log = (session / f'{service}.container.log').open('wb')
+            logs.append(log)
+            command = worker_prefix + ['run', '--rm', '--no-deps', '-T', '--name', name,
+                                       service, 'python', '-m', f'cups.{service}_worker',
+                                       '--session', mounted_session]
+            processes.append(subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT))
+        name = f'daniel-cups-{token}-runtime'
+        names.append(name)
+        command = runtime_prefix + ['run', '--rm', '--no-deps', '-T', '--name', name,
+                                    '-e', 'FASTRTPS_DEFAULT_PROFILES_FILE=' + profile,
+                                    '-e', 'FASTDDS_DEFAULT_PROFILES_FILE=' + profile]
+        # Forward selected names, never secret values in the command or logs.
+        for key in ('OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CUPS_MODEL'):
+            if env.get(key):
+                command += ['-e', key]
+        command += ['runtime', 'python', '-m', 'cups.run', '--session', mounted_session,
+                    '--calibration', calibration]
+        if api_config:
+            command += ['--api-config', api_config]
+        for option in ('bounds_min', 'bounds_max'):
+            if getattr(args, option, None) is not None:
+                command += ['--' + option.replace('_', '-'), *map(str, getattr(args, option))]
+        for flag in ('live', 'check', 'headless'):
+            if getattr(args, flag):
+                command.append('--' + flag)
+        runtime = subprocess.Popen(command, env=env)
+        processes.append(runtime)
+        while True:
+            try:
+                return runtime.wait(timeout=.25)
+            except subprocess.TimeoutExpired:
+                # Runtime publishes this only after closing the robot and devices.
+                # Workers may observe it before the runtime process has fully exited.
+                if (session / 'stop').exists():
+                    continue
+                for service, worker in zip(('vision', 'grasp'), processes[:2]):
+                    if worker.poll() is not None:
+                        raise ValueError(f'{service} worker exited; see {session / (service + ".container.log")}')
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        # Stop only containers created by this invocation, even after partial startup.
+        for name in reversed(names):
+            try:
+                subprocess.run(['docker', 'stop', '--time', '8', name], env=env,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        for process in processes:
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+        for name in reversed(names):
+            try:
+                subprocess.run(['docker', 'rm', '-f', name], env=env,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        for log in logs:
+            log.close()
+
+
 def validate_build_inputs(services) -> None:
     """Check the simple, local COPY form used by this project's Dockerfiles."""
     missing = set()
@@ -384,6 +495,18 @@ def main(argv=None):
     p = sub.add_parser('build', help='Build images only; no devices or robot connection')
     p.add_argument('services', nargs='*', choices=SERVICES)
     sub.add_parser('config', help='Render the base Compose configuration')
+    sub.add_parser('setup-cups', help='Download and verify fixed cup-model weights; no devices or robot access')
+    p = sub.add_parser('cups', help='Original cup experiment on D405/Franka; preview by default')
+    p.add_argument('--calibration', required=True, help='Existing calibration JSON inside the workspace')
+    p.add_argument('--api-config', help='Local API configuration file inside the workspace')
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument('--live', action='store_true', help='Enable robot commands behind the original LB/A gates')
+    mode.add_argument('--check', action='store_true', help='Read-only device/model/ROS interface checks')
+    p.add_argument('--headless', action='store_true', help='Disable the X11 window')
+    p.add_argument('--bounds-min', type=float, nargs=3, metavar=('X', 'Y', 'Z'),
+                   help='Minimum commanded workspace corner in Franka base metres')
+    p.add_argument('--bounds-max', type=float, nargs=3, metavar=('X', 'Y', 'Z'),
+                   help='Maximum commanded workspace corner in Franka base metres')
     p = sub.add_parser('run', help='Run a command or shell in one selected environment')
     p.add_argument('--devices', action='store_true', help='D405 and Xbox for runtime only')
     p.add_argument('--gui', action='store_true', help='Station X11 for runtime only')
@@ -408,6 +531,11 @@ def main(argv=None):
         if args.action == 'build':
             validate_build_inputs(args.services or SERVICES)
         env = make_environment(read_config(args.env_file))
+        if args.action == 'setup-cups':
+            setup_cups(env)
+            return 0
+        if args.action == 'cups':
+            return run_cups(args, env)
         if args.action == 'doctor':
             report = doctor(env, args.mode)
             if args.json:

@@ -1,0 +1,5 @@
+# Original SAM/DINOv2/Cutie sources are fixed separately in cups-models.json.
+hydra-core==1.3.2
+omegaconf==2.3.0
+einops==0.8.1
+gdown==5.2.0

@@ -1,0 +1,159 @@
+"""Stateful, single-view cup perception worker; no ROS or command imports."""
+import argparse
+import hashlib
+import json
+
+import numpy as np
+
+
+DEFAULT_CONFIG = dict(device="cuda", seed=0, num_candidates_per_mask=5,
+                      min_dist_bt_keypoints=.06, max_mask_ratio=.5,
+                      bounds_min=[-.2, -1., -.2], bounds_max=[1., .8, 1.2])
+
+
+def frame_from_request(payload, arrays):
+    """Freeze RGB, optical depth and calibration as one named observation."""
+    required = ("rgb", "depth", "intrinsic", "T_base_camera")
+    view = {name: np.array(arrays[name], copy=True, order="C") for name in required}
+    rgb, depth, k, transform = (view[name] for name in required)
+    if (rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] != 3
+            or depth.shape != rgb.shape[:2] or depth.dtype.kind != "f"
+            or min(depth.shape) < 14):
+        raise ValueError("Expected RGB uint8 HxWx3 and matching optical metre depth")
+    if (k.shape != (3, 3) or not np.isfinite(k).all() or min(k[0, 0], k[1, 1]) <= 0
+            or not np.allclose(k[2], [0, 0, 1])):
+        raise ValueError("Invalid color camera intrinsic matrix")
+    if (transform.shape != (4, 4) or not np.isfinite(transform).all()
+            or not np.allclose(transform[3], [0, 0, 0, 1])
+            or not np.allclose(transform[:3, :3].T @ transform[:3, :3], np.eye(3), atol=1e-5)
+            or not np.isclose(np.linalg.det(transform[:3, :3]), 1., atol=1e-5)):
+        raise ValueError("Invalid optical-to-base rigid transform")
+    frame_id = payload["frame_id"]
+    captured_at = float(payload["captured_at"])
+    if type(frame_id) is not int or frame_id < 0 or not np.isfinite(captured_at):
+        raise ValueError("Expected a nonnegative frame ID and finite capture timestamp")
+    for value in view.values():
+        value.setflags(write=False)
+    return dict(frame_id=frame_id, captured_at=captured_at, views=[view])
+
+
+def frame_digest(frame):
+    digest = hashlib.sha256()
+    digest.update(json.dumps([frame["frame_id"], frame["captured_at"]]).encode())
+    for name, value in sorted(frame["views"][0].items()):
+        digest.update(name.encode())
+        digest.update(str((value.dtype.str, value.shape)).encode())
+        digest.update(value.tobytes())
+    return digest.hexdigest()
+
+
+class VisionWorker:
+    def __init__(self, factory=None):
+        self.factory = factory
+        self.models = None
+        self.initial = None
+        self.ids = None
+        self.last_frame_id = None
+        self.camera_signature = None
+        self.last_captured_at = None
+        self.config = None
+
+    def _model(self, payload):
+        config = dict(DEFAULT_CONFIG, **payload.get("config", {}))
+        if self.models is None:
+            if self.factory is None:
+                from .vision_models import VisionModels
+                factory = VisionModels
+            else:
+                factory = self.factory
+            self.models = factory(config)
+            self.config = config
+        elif config != self.config and payload.get("config"):
+            raise ValueError("Vision configuration cannot change during a trial")
+        return self.models
+
+    def __call__(self, op, payload, arrays):
+        if op == "check":
+            from .vision_models import check_models
+            return check_models(), {}
+        model = self._model(payload)
+        if op == "propose":
+            if self.initial is not None or self.ids is not None:
+                raise ValueError("Propose only once per trial; restart worker for a new trial")
+            frame = frame_from_request(payload, arrays)
+            result = model.propose(frame)
+            self.initial = frame
+            view = frame["views"][0]
+            self.camera_signature = (view["depth"].shape, view["intrinsic"].tobytes(),
+                                     view["T_base_camera"].tobytes())
+            return dict(frame_id=frame["frame_id"], captured_at=frame["captured_at"],
+                        frame_sha256=frame_digest(frame), candidates=result["candidates"],
+                        mask_members={str(k): v for k, v in result["mask_members"].items()}), {
+                            "numbered_rgb": result["numbered_rgb"], "rgb": frame["views"][0]["rgb"]}
+        if op == "initialize":
+            if self.initial is None or self.ids is not None:
+                raise ValueError("Initialize exactly once after proposal")
+            if payload.get("frame_id") != self.initial["frame_id"]:
+                raise ValueError("Initialize must refer to the proposal frame")
+            if arrays:
+                frame = frame_from_request(payload, arrays)
+                if frame_digest(frame) != frame_digest(self.initial):
+                    raise ValueError("Initialize frame differs from the proposal snapshot")
+            ids, masks = payload["ids"], payload["mask_ids"]
+            if (not isinstance(ids, list) or not ids or len(set(ids)) != len(ids)
+                    or any(type(i) is not int for i in ids)
+                    or not isinstance(masks, list) or len(masks) != len(ids)
+                    or len(set(masks)) != len(masks) or any(type(i) is not int for i in masks)):
+                raise ValueError("Select one distinct mask and original ID for every cup")
+            frame = self.initial
+            result = model.initialize(frame, masks, ids)
+            self.ids = list(ids)
+            self.last_frame_id = self.initial["frame_id"]
+            self.last_captured_at = self.initial["captured_at"]
+            self.initial = None
+        elif op == "track":
+            if self.ids is None:
+                raise ValueError("Initialize before tracking")
+            frame = frame_from_request(payload, arrays)
+            if frame["frame_id"] <= self.last_frame_id:
+                raise ValueError("Tracking frames must advance monotonically")
+            if frame["captured_at"] <= self.last_captured_at:
+                raise ValueError("Tracking capture timestamps must advance monotonically")
+            view = frame["views"][0]
+            signature = (view["depth"].shape, view["intrinsic"].tobytes(), view["T_base_camera"].tobytes())
+            if signature != self.camera_signature:
+                raise ValueError("Camera calibration or image dimensions changed during tracking")
+            result = model.track(frame)
+            self.last_frame_id = frame["frame_id"]
+            self.last_captured_at = frame["captured_at"]
+        else:
+            raise ValueError(f"Unknown vision operation: {op}")
+        if result["frame_id"] != frame["frame_id"] or result["captured_at"] != frame["captured_at"]:
+            raise ValueError("Perception returned a different source frame")
+        if list(result["ids"]) != self.ids:
+            raise ValueError("Perception changed original keypoint identities")
+        points, masks = np.asarray(result["points"]), np.asarray(result["masks"])
+        if (points.shape != (len(self.ids), 3) or masks.ndim != 3 or masks.dtype != bool
+                or masks.shape != (len(self.ids), *frame["views"][0]["depth"].shape)):
+            raise ValueError("Invalid tracking result shapes")
+        return dict(frame_id=result["frame_id"], captured_at=result["captured_at"], ids=self.ids,
+                    visible=np.isfinite(points).all(axis=1).tolist()), {"points": points, "masks": masks}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--session")
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args(argv)
+    if args.check:
+        from .vision_models import check_models
+        print(json.dumps(check_models(), indent=2))
+        return
+    if not args.session:
+        parser.error("Use --session PATH or --check")
+    from .ipc import serve
+    serve(args.session, "vision", VisionWorker())
+
+
+if __name__ == "__main__":
+    main()

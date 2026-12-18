@@ -23,3 +23,14 @@ Source notices and attribution already present in the files are preserved. This
 repository does not apply a new blanket license to the combined source tree.
 Dependencies fetched during image builds keep their upstream terms; their pinned
 sources are documented in `docker/IMAGE-NOTES.md` and the Docker build scripts.
+
+The cup experiment ports control, capture-route, candidate selection and visual
+tracking from `ZenWang00/master-thesis-workspace` revision
+`7f1d398d5dffbc2bec3932f290ef6993c5c8617e`. The control/capture source hashes are
+checked by regression tests. Real camera, FR3, Linux IPC and drawing adapters are
+in `franka_stream/cups/`; simulation assets and private experiment data are excluded.
+
+SAM, DINOv2, Cutie and GraspNet source revisions and model checksums are recorded
+in `docker/cups-models.json`. Builds fetch their original sources and notices.
+GraspNet code/models retain the upstream non-commercial-use terms:
+https://github.com/graspnet/graspnet-baseline/blob/280c215129f759ed8649cb4e89fc5dfee55f4f80/LICENSE

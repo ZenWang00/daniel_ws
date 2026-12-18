@@ -1,0 +1,393 @@
+"""Single D405 adaptation of original SAM/DINOreg4/Cutie cup perception.
+
+Source: master-thesis-workspace@7f1d398, cup_pair_vision_models.py.
+Model algorithms/thresholds are retained; frames are optical-to-base and there
+is one measured view, with no simulation coordinates or side-view recovery.
+"""
+from collections import deque
+import math
+import os
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageDraw
+import torch
+import torch.nn.functional as F
+from sklearn.cluster import KMeans, MeanShift
+from sklearn.decomposition import PCA
+
+
+MODEL_DIR = Path(os.getenv("DANIEL_CUP_MODEL_DIR", "/opt/daniel/models"))
+SOURCE_DIR = Path(os.getenv("DANIEL_CUP_SOURCE_DIR", "/opt/daniel/cup-sources"))
+
+
+def _path(variable, default):
+    relative = Path(default)
+    root = MODEL_DIR if relative.parts[0] == "models" else SOURCE_DIR
+    path = Path(os.getenv(variable) or root / Path(*relative.parts[1:]))
+    if not path.exists():
+        raise FileNotFoundError(f"Missing vision asset {path} ({variable})")
+    return path
+
+
+def _rgb_tensor(rgb, device):
+    # Frame buffers can be read-only shared-memory views. Take an owned copy.
+    return torch.tensor(np.asarray(rgb), device=device).permute(2, 0, 1).float().div_(255.)
+
+
+def world_points(view):
+    """Measured color-optical metre depth transformed into robot base."""
+    depth = np.asarray(view["depth"], dtype=np.float32)
+    k = np.asarray(view["intrinsic"])
+    pose = np.asarray(view["T_base_camera"], dtype=np.float32)
+    rows, cols = np.indices(depth.shape, dtype=np.float32)
+    valid = np.isfinite(depth) & (depth > 0)
+    z = np.where(valid, depth, 0)
+    camera = np.stack(((cols-k[0, 2])*z/k[0, 0],
+                       (rows-k[1, 2])*z/k[1, 1], z), axis=-1)
+    world = (camera @ pose[:3, :3].T + pose[:3, 3]).astype(np.float32)
+    world[~valid] = np.nan
+    return world
+
+
+def _sam_masks(rgb, device):
+    from segment_anything import SamAutomaticMaskGenerator, sam_model_registry
+
+    weights = _path("REKEP_SAM_CHECKPOINT", "models/sam_vit_b_01ec64.pth")
+    sam = sam_model_registry["vit_b"](checkpoint=str(weights)).eval().to(device)
+    generator = SamAutomaticMaskGenerator(sam, points_per_batch=8)
+    return [r["segmentation"] for r in generator.generate(np.ascontiguousarray(rgb))]
+
+
+def _load_dino(device):
+    repo = _path("REKEP_DINO_REPO", "src/dinov2")
+    weights = _path("REKEP_DINO_CHECKPOINT", "models/dinov2_vits14_reg4_pretrain.pth")
+    net = torch.hub.load(str(repo), "dinov2_vits14_reg", source="local", pretrained=False)
+    net.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True))
+    return net.eval().to(device)
+
+
+def _load_cutie(device):
+    from cutie.inference.inference_core import InferenceCore
+    from cutie.inference.utils.args_utils import get_dataset_cfg
+    from cutie.model.cutie import CUTIE
+    from hydra import compose, initialize_config_dir
+    from omegaconf import open_dict
+
+    weights = _path("REKEP_CUTIE_CHECKPOINT", "models/cutie-base-mega.pth")
+    from cutie.model import cutie as cutie_module
+    cfg_dir = Path(cutie_module.__file__).resolve().parents[1] / "config"
+    with initialize_config_dir(config_dir=str(cfg_dir), version_base="1.3"):
+        cfg = compose(config_name="eval_config")
+    with open_dict(cfg.model):
+        cfg.model.resnet_model_path = str(weights.parent)
+    get_dataset_cfg(cfg)
+    model = CUTIE(cfg).eval()
+    model.load_weights(torch.load(weights, map_location="cpu", weights_only=True))
+    return InferenceCore(model.to(device), cfg)
+
+
+def _patch_grid(net, view, device):
+    image = _rgb_tensor(view["rgb"], device).unsqueeze(0)
+    h, w = image.shape[-2:]
+    size = (h // 14 * 14, w // 14 * 14)
+    image = F.interpolate(image, size=size, mode="bilinear", align_corners=False, antialias=True)
+    mean = image.new_tensor([0.485, 0.456, 0.406])[:, None, None]
+    std = image.new_tensor([0.229, 0.224, 0.225])[:, None, None]
+    tokens = net.forward_features((image - mean) / std)["x_norm_patchtokens"]
+    return tokens.transpose(1, 2).reshape(1, -1, size[0] // 14, size[1] // 14).float()
+
+
+def _sample(grid, pixels, shape):
+    """Sample only the required pixel descriptors from the bilinear feature field."""
+    xy = torch.as_tensor(pixels[:, ::-1].copy(), device=grid.device).float()
+    xy = (xy + .5) * (2 / xy.new_tensor(shape[::-1])) - 1
+    sampled = F.grid_sample(grid, xy.reshape(1, 1, -1, 2), align_corners=False,
+                            mode="bilinear", padding_mode="border")
+    return sampled[0, :, 0, :].T.contiguous()
+
+
+def _cosine_map(grid, references, shape):
+    """Exact cosine of bilinearly interpolated descriptors without H*W*384 storage.
+
+    Each pixel descriptor is a weighted sum of four patch descriptors. Its squared
+    norm is the quadratic form of their 4x4 Gram matrix, evaluated on each pixel.
+    """
+    _, _, gh, gw = grid.shape
+    h, w = shape
+    y = ((torch.arange(h, device=grid.device) + .5) * gh / h - .5).clamp(0, gh - 1)
+    x = ((torch.arange(w, device=grid.device) + .5) * gw / w - .5).clamp(0, gw - 1)
+    iy, ix = y.long(), x.long()
+    dy, dx = (y - iy)[:, None], (x - ix)[None, :]
+    weights = [(1-dy)*(1-dx), (1-dy)*dx, dy*(1-dx), dy*dx]
+    padded = F.pad(grid, (0, 1, 0, 1), mode="replicate")[0]
+    patches = [padded[:, r:r+gh, c:c+gw] for r, c in ((0,0), (0,1), (1,0), (1,1))]
+    norm_sq = grid.new_zeros(shape)
+    for i in range(4):
+        for j in range(i, 4):
+            gram = (patches[i] * patches[j]).sum(0)
+            norm_sq += (1 if i == j else 2) * weights[i] * weights[j] * gram[iy[:, None], ix]
+    dots = F.conv2d(grid, F.normalize(references, dim=1)[:, :, None, None])
+    dots = F.interpolate(dots, size=shape, mode="bilinear", align_corners=False)[0]
+    return dots / norm_sq.clamp_min_(1e-12).sqrt_()
+
+
+def _propose_points(grid, xyz, masks, config):
+    count = config["num_candidates_per_mask"]
+    workspace = (np.isfinite(xyz).all(-1) & (xyz >= config["bounds_min"]).all(-1)
+                 & (xyz <= config["bounds_max"]).all(-1))
+    proposals = []
+    for mask_id, mask in masks.items():
+        pixels = np.argwhere(workspace & mask)
+        if not len(pixels) or mask.mean() > config["max_mask_ratio"]:
+            continue
+        if len(pixels) > count:
+            features = _sample(grid, pixels, mask.shape).cpu().numpy()
+            reduced = PCA(n_components=3, svd_solver="randomized", random_state=config["seed"]).fit_transform(features)
+            clusters = KMeans(n_clusters=count, n_init=3, random_state=config["seed"]).fit(reduced)
+            selected = []
+            for i, center in enumerate(clusters.cluster_centers_):
+                members = np.flatnonzero(clusters.labels_ == i)
+                if len(members):
+                    selected.append(members[np.linalg.norm(reduced[members] - center, axis=1).argmin()])
+            pixels = pixels[selected]
+        for row, col in pixels:
+            proposals.append(dict(pixel_rc=[int(row), int(col)], world=xyz[row, col].tolist(),
+                                  mask_id=mask_id))
+    if not proposals:
+        raise ValueError("SAM proposals contain no valid workspace keypoints")
+    positions = np.array([p["world"] for p in proposals])
+    centers = MeanShift(bandwidth=config["min_dist_bt_keypoints"], n_jobs=1).fit(positions).cluster_centers_
+    indices = {int(np.linalg.norm(positions - center, axis=1).argmin()) for center in centers}
+    selected = sorted((proposals[i] for i in indices), key=lambda p: p["pixel_rc"][::-1])
+    for i, proposal in enumerate(selected):
+        proposal["id"] = i
+    return selected
+
+
+def _annotate(rgb, points, masks):
+    """Keypoints on the main image and individually labelled SAM masks on crops."""
+    main = Image.fromarray(rgb)
+    draw = ImageDraw.Draw(main)
+    for point in points:
+        y, x = point["pixel_rc"]
+        label = str(point["id"])
+        draw.ellipse((x-2, y-2, x+2, y+2), fill="red")
+        draw.text((x+3, y-6), label, fill="white", stroke_width=2, stroke_fill="black")
+    tile = 128
+    cols = max(1, main.width // tile)
+    out = Image.new("RGB", (main.width, main.height + tile * math.ceil(len(masks) / cols)), "#222222")
+    out.paste(main)
+    draw = ImageDraw.Draw(out)
+    for idx, (mask_id, mask) in enumerate(masks.items()):
+        rows, cols_on_image = np.where(mask)
+        # Context and highlight identify a whole object even when SAM also proposed parts.
+        y0, x0 = max(0, rows.min()-12), max(0, cols_on_image.min()-12)
+        y1, x1 = rows.max()+13, cols_on_image.max()+13
+        crop_mask = mask[y0:y1, x0:x1]
+        crop = rgb[y0:y1, x0:x1].copy()
+        crop[crop_mask] = .64*crop[crop_mask] + .36*np.array([28, 244, 104])
+        scale = min((tile - 2) / crop.shape[1], (tile - 21) / crop.shape[0])
+        size = (max(1, round(crop.shape[1] * scale)), max(1, round(crop.shape[0] * scale)))
+        preview = Image.fromarray(crop).resize(size, Image.Resampling.BILINEAR)
+        detail = ImageDraw.Draw(preview)
+        for point in points:
+            r, c = point["pixel_rc"]
+            if mask[r, c]:
+                px, py = (c - x0) * scale, (r - y0) * scale
+                detail.ellipse((px-2, py-2, px+2, py+2), fill="red")
+                detail.text((px+3, py-6), str(point["id"]), fill="white",
+                            stroke_width=1, stroke_fill="black")
+        x, y = idx % cols * tile, main.height + idx // cols * tile
+        out.paste(preview, (x, y+18))
+        draw.text((x+2, y+2), f"M{mask_id}", fill="white")
+    return np.asarray(out)
+
+
+def _robust_position(xyz):
+    if not len(xyz):
+        return None
+    distances = np.linalg.norm(xyz - np.median(xyz, axis=0), axis=1)
+    keep = distances <= max(2 * np.median(distances), 1e-6)
+    return xyz[keep].mean(0) if np.any(keep) else None
+
+
+
+class VisionModels:
+    def __init__(self, config):
+        self.config = config
+        self.visual_tracking = True
+        self.device = torch.device(os.getenv("REKEP_VISION_DEVICE") or config["device"])
+        # Leave cores for the runtime, gamepad polling and GraspNet service.
+        torch.set_num_threads(min(4, torch.get_num_threads()))
+        self.dino = None
+        self.cutie = None
+        self.ids = []
+        self.first_id = None
+
+    @torch.inference_mode()
+    def propose(self, frame):
+        main = frame["views"][0]
+        rgb = np.asarray(main["rgb"])
+        # SAM-B's full-image encoder peaks near 2.8 GiB on this scene. Stage
+        # this one-shot model on the host if other models occupy the device.
+        sam_device = self.device
+        if self.device.type == "cuda" and torch.cuda.mem_get_info(self.device.index)[0] < 3.25 * 2**30:
+            sam_device = torch.device("cpu")
+        print(f"First-frame SAM device: {sam_device}. Cutie device: {self.device}. "
+              f"Visual keypoint tracking: {self.visual_tracking}.", flush=True)
+        masks = _sam_masks(rgb, sam_device)
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+        self.dino = _load_dino(self.device)
+        self.first_id = frame["frame_id"]
+        self.first_grid = _patch_grid(self.dino, main, self.device)
+        self.masks = dict(enumerate(masks))
+        self.candidates = _propose_points(self.first_grid, world_points(main), self.masks, self.config)
+        if not self.visual_tracking:
+            self.dino = None
+            del self.first_grid
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
+        members = {i: [p["id"] for p in self.candidates if mask[tuple(p["pixel_rc"])]]
+                   for i, mask in self.masks.items() if mask.mean() <= self.config["max_mask_ratio"]}
+        members = {i: ids for i, ids in members.items() if ids}
+        if not members:
+            raise ValueError("No SAM object mask covers a valid workspace keypoint")
+        self.masks = {i: self.masks[i] for i in members}
+        return dict(numbered_rgb=_annotate(rgb, self.candidates, self.masks),
+                    candidates=self.candidates, mask_members=members)
+
+    @torch.inference_mode()
+    def initialize(self, frame, mask_ids, ids):
+        if self.first_id != frame["frame_id"] or not frame["views"]:
+            raise ValueError("The original proposal frame is required")
+        if len(frame["views"]) != 1:
+            raise ValueError("D405 tracking requires exactly one measured view")
+        if not ids or len(set(ids)) != len(ids) or any(i < 0 or i >= len(self.candidates) for i in ids):
+            raise ValueError("Select distinct proposed cup keypoint IDs")
+        self.single_mask = False
+        mask_ids = list(mask_ids)
+        if not self.single_mask and (len(mask_ids) != len(ids) or len(set(mask_ids)) != len(ids)):
+            raise ValueError("Each cup keypoint requires its own distinct SAM mask")
+        self.object_labels = np.arange(1, len(mask_ids) + 1)
+        self.site_labels = np.ones(len(ids), dtype=int) if self.single_mask else self.object_labels.copy()
+        selected_masks = np.stack([self.masks[i] for i in mask_ids])
+        labels = np.where(selected_masks.sum(axis=0) == 1, selected_masks.argmax(axis=0) + 1, 0)
+        selected = [self.candidates[i] for i in ids]
+        if any(labels[tuple(p["pixel_rc"])] != label for p, label in zip(selected, self.site_labels)):
+            raise ValueError("Each keypoint must lie unambiguously on its selected cup mask")
+        points = np.array([p["world"] for p in selected], dtype=np.float32)
+        self.ids = list(ids)
+        if self.visual_tracking:
+            self.refs = self._reference_features(frame, points)
+            self.history = [deque([p.copy()], maxlen=10) for p in points]
+            del self.first_grid
+        self.cutie = _load_cutie(self.device)
+        self.cutie.step(_rgb_tensor(frame["views"][0]["rgb"], self.device),
+                        torch.tensor(labels, device=self.device).long(), objects=self.object_labels.tolist(),
+                        force_permanent=True)
+        self.masks.clear()
+        return self._result(frame, points, labels)
+
+    def _reference_features(self, frame, points):
+        sums = self.first_grid.new_zeros((len(points), self.first_grid.shape[1]))
+        counts = np.zeros(len(points), dtype=int)
+        for n, view in enumerate(frame["views"]):
+            grid = self.first_grid if n == 0 else _patch_grid(self.dino, view, self.device)
+            xyz = world_points(view)
+            for i, point in enumerate(points):
+                pixels = np.argwhere(np.linalg.norm(xyz - point, axis=-1) <= .02)
+                if len(pixels):
+                    sums[i] += _sample(grid, pixels, xyz.shape[:2]).sum(0)
+                    counts[i] += len(pixels)
+        if not all(counts):
+            raise ValueError("A selected keypoint has no valid RGB-D samples within 2 cm")
+        return sums / sums.new_tensor(counts)[:, None]
+
+    def _result(self, frame, points, labels):
+        depth = frame["views"][0]["depth"]
+        masks = (labels == self.site_labels[:, None, None]) & (np.isfinite(depth) & (depth > 0))
+        result = dict(frame_id=frame["frame_id"], captured_at=frame["captured_at"],
+                      ids=self.ids.copy(), points=points, visible=np.isfinite(points).all(axis=1), masks=masks)
+        if self.single_mask:
+            result["mask"] = masks[0]
+        return result
+
+    @torch.inference_mode()
+    def track(self, frame):
+        points = np.full((len(self.ids), 3), np.nan, dtype=np.float32)
+        prediction = self.cutie.step(_rgb_tensor(frame["views"][0]["rgb"], self.device))
+        # All permanent objects are registered together in label order at initialization.
+        labels = prediction.argmax(dim=0).cpu().numpy()
+        if self.visual_tracking:
+            self._track_keypoints(frame, points, labels)
+        return self._result(frame, points, labels)
+
+    def _track_keypoints(self, frame, points, labels):
+        if len(frame["views"]) != 1:
+            raise ValueError("Tracking requires one D405 view")
+        positions = [[] for _ in self.ids]
+        scores = [[] for _ in self.ids]
+        for index, view in enumerate(frame["views"]):
+            xyz = world_points(view)
+            grid = _patch_grid(self.dino, view, self.device)
+            similarity = _cosine_map(grid, self.refs, xyz.shape[:2])
+            valid = torch.as_tensor(np.isfinite(xyz).all(-1), device=self.device)
+            similarity.masked_fill_(~valid, -torch.inf)
+            if not self.single_mask:
+                regions = labels == self.site_labels[:, None, None]
+                similarity.masked_fill_(~torch.as_tensor(regions, device=self.device), -torch.inf)
+            top, indices = similarity.flatten(1).topk(min(100, valid.numel()), dim=1)
+            for i, (values, flat_pixels) in enumerate(zip(top.cpu().numpy(), indices.cpu().numpy())):
+                keep = values >= .6
+                positions[i].append(xyz.reshape(-1, 3)[flat_pixels[keep]])
+                scores[i].append(values[keep])
+        for i in range(len(points)):
+            order = np.argsort(np.concatenate(scores[i]))[-100:]
+            observation = _robust_position(np.concatenate(positions[i])[order])
+            if observation is None:
+                self.history[i].clear()
+            else:
+                self.history[i].append(observation)
+                points[i] = np.mean(self.history[i], axis=0)
+
+
+@torch.inference_mode()
+def check_models():
+    """Exercise all fixed models on CUDA without opening any hardware."""
+    if not torch.cuda.is_available():
+        raise RuntimeError("Cup vision requires CUDA for this validation")
+    from segment_anything import SamPredictor, sam_model_registry
+    device = torch.device("cuda")
+    rgb = np.zeros((128, 128, 3), dtype=np.uint8)
+    rgb[32:96, 32:96] = [160, 90, 40]
+    sam = sam_model_registry["vit_b"](checkpoint=str(_path(
+        "REKEP_SAM_CHECKPOINT", "models/sam_vit_b_01ec64.pth"))).eval().to(device)
+    predictor = SamPredictor(sam)
+    predictor.set_image(rgb)
+    masks, scores, _ = predictor.predict(point_coords=np.array([[64, 64]]),
+                                         point_labels=np.array([1]), multimask_output=False)
+    if not np.isfinite(scores).all() or masks.shape[-2:] != (128, 128):
+        raise RuntimeError("SAM CUDA inference produced invalid output")
+    del predictor, sam
+    torch.cuda.empty_cache()
+    dino = _load_dino(device)
+    features = _patch_grid(dino, {"rgb": rgb}, device)
+    if not torch.isfinite(features).all():
+        raise RuntimeError("DINO CUDA inference produced invalid output")
+    del dino, features
+    torch.cuda.empty_cache()
+    cutie = _load_cutie(device)
+    labels = torch.zeros((128, 128), dtype=torch.long, device=device)
+    labels[32:96, 32:96] = 1
+    cutie.step(_rgb_tensor(rgb, device), labels, objects=[1], force_permanent=True)
+    prediction = cutie.step(_rgb_tensor(rgb, device))
+    if not torch.isfinite(prediction).all():
+        raise RuntimeError("Cutie CUDA inference produced invalid output")
+    torch.cuda.synchronize()
+    del cutie, prediction, labels
+    torch.cuda.empty_cache()
+    return dict(ready=True, device=torch.cuda.get_device_name(0), torch=torch.__version__,
+                cuda=torch.version.cuda, models=["SAM-vit_b", "DINOv2-vits14-reg4", "Cutie-base-mega"],
+                validation="CUDA model inference on synthetic images; no camera or robot")

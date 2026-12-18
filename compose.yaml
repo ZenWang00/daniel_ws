@@ -76,6 +76,39 @@ services:
     environment:
       HF_HOME: /home/daniel/.cache/huggingface
       TORCH_HOME: /home/daniel/.cache/torch
+      DANIEL_CUP_SOURCE_DIR: /opt/daniel/cup-sources
+      DANIEL_CUP_MODEL_DIR: /home/daniel/.cache/cups/models
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "4"
+    volumes: [*workspace, *cache]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${DANIEL_GPU_ID:-0}"]
+              capabilities: [gpu]
+    command: [bash]
+
+  grasp:
+    image: daniel/thesis-grasp:cu128
+    profiles: [grasp]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.grasp
+      args:
+        HOST_UID: ${HOST_UID:-1000}
+        HOST_GID: ${HOST_GID:-1000}
+    init: true
+    working_dir: /workspace/daniel_ws
+    cpuset: ${DANIEL_WORKER_CPUS:-}
+    cpus: ${DANIEL_VISION_CPUS:-8}
+    mem_limit: ${DANIEL_VISION_MEMORY:-32g}
+    shm_size: 2g
+    environment:
+      DANIEL_CUP_SOURCE_DIR: /opt/daniel/cup-sources
+      DANIEL_CUP_MODEL_DIR: /home/daniel/.cache/cups/models
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
       OPENBLAS_NUM_THREADS: "1"
       OMP_NUM_THREADS: "4"
