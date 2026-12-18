@@ -1,0 +1,7 @@
+<library path="franka_stream">
+  <class name="franka_stream/CartesianStreamController"
+         type="franka_stream::CartesianStreamController"
+         base_class_type="controller_interface::ControllerInterface">
+    <description>Streams Cartesian pose targets to the FR3 Cartesian pose interface.</description>
+  </class>
+</library>

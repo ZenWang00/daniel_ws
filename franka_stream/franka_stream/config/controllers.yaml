@@ -1,0 +1,33 @@
+/**:
+  controller_manager:
+    ros__parameters:
+      update_rate: 1000
+      thread_priority: 97
+      joint_state_broadcaster:
+        type: joint_state_broadcaster/JointStateBroadcaster
+      franka_robot_state_broadcaster:
+        type: franka_robot_state_broadcaster/FrankaRobotStateBroadcaster
+      cartesian_stream_controller:
+        type: franka_stream/CartesianStreamController
+
+/**:
+  franka_robot_state_broadcaster:
+    ros__parameters:
+      convenience_publish_rate: 200   # Hz: current_pose, wrenches, ... (what the remote PC reads)
+
+/**:
+  cartesian_stream_controller:
+    ros__parameters:
+      # Box in the base frame (fr3_link0) for the O_T_EE position; targets are clamped into it.
+      workspace_min: [0.0, -0.70, 0.02]
+      workspace_max: [0.85, 0.70, 0.90]
+      # Reference limits, per axis (Ruckig). Franka maxima: 3 m/s, 9 m/s^2, 4500 m/s^3.
+      max_linear_velocity: 0.3
+      max_linear_acceleration: 2.0
+      max_linear_jerk: 30.0
+      max_angular_velocity: 1.0
+      max_angular_acceleration: 5.0
+      max_angular_jerk: 50.0
+      target_timeout: 0.2          # s without targets: brake to a stop and hold
+      max_target_distance: 0.15    # m between target and reference, else the target is rejected
+      max_target_angle: 0.8        # rad

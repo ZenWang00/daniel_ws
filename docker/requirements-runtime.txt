@@ -1,0 +1,10 @@
+# ROS Python remains available through --system-site-packages.
+# Keep the numerical pair used by the calibration and offline core.
+numpy==1.26.4
+scipy==1.11.4
+opencv-contrib-python==4.11.0.86
+# librealsense / pyrealsense2 2.59.2 is compiled with the RSUSB backend by
+# build-realsense.sh; do not replace it with an unspecified wheel backend.
+PyYAML==6.0.1
+Pillow==10.2.0
+pytest==7.4.4

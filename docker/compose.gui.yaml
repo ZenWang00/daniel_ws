@@ -1,0 +1,16 @@
+services:
+  runtime:
+    environment:
+      DISPLAY: ${DISPLAY:?An X11 session is required}
+      XAUTHORITY: /tmp/daniel.xauth
+      QT_X11_NO_MITSHM: "1"
+    volumes:
+      - type: bind
+        source: /tmp/.X11-unix
+        target: /tmp/.X11-unix
+        read_only: true
+      - type: bind
+        source: ${DANIEL_XAUTH_FILE:?Use station.py --gui}
+        target: /tmp/daniel.xauth
+        read_only: true
+        bind: {create_host_path: false}

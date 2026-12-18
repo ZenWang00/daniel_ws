@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools==75.8.0", "wheel==0.45.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ssc-runtime"
+version = "0.8.0"
+description = "Robot-owned offline shared-control coordination"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "ssc-core @ git+https://github.com/ZenWang00/semantic-shared-control.git@e9f54789b3e62c8bbe01772a3bd96bd581f6fb66",
+]
+
+[project.optional-dependencies]
+test = ["pytest==7.4.4"]
+
+[project.scripts]
+ssc-offline = "ssc_runtime.runner:main"
+
+[tool.setuptools.package-data]
+ssc_runtime = ["data/*.json", "data/*.md"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["ssc_runtime*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib"

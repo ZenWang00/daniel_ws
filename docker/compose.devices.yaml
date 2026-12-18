@@ -1,0 +1,9 @@
+# Exact nodes are resolved on each launch; reconnecting USB requires relaunch.
+services:
+  runtime:
+    devices:
+      - "${DANIEL_D405_DEVICE:?D405 not selected}:${DANIEL_D405_DEVICE}:rwm"
+      - "${DANIEL_XBOX_DEVICE:?Xbox not selected}:/dev/input/js0:r"
+    group_add:
+      - "${DANIEL_USB_GID:?Missing USB group}"
+      - "${DANIEL_INPUT_GID:?Missing input group}"

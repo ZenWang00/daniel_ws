@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.ws/
+.env
+.env.*
+!.env.pencil-mugs.example

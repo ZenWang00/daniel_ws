@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""Daniel's local station launcher. doctor is read-only; no remote deployment."""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+from pathlib import Path
+import platform
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+CONTAINER_ROOT = Path('/workspace/daniel_ws')
+SERVICES = ('runtime', 'vision', 'offline')
+KEYS = {
+    'DANIEL_GPU_ID', 'ROS_DOMAIN_ID', 'ROBOT_IP', 'DANIEL_RT_CPUS',
+    'DANIEL_WORKER_CPUS', 'DANIEL_RUNTIME_CPUS', 'DANIEL_VISION_CPUS',
+    'DANIEL_RUNTIME_MEMORY', 'DANIEL_VISION_MEMORY', 'DANIEL_D405_SERIAL',
+    'DANIEL_XBOX_DEVICE', 'DANIEL_ROBOT_SYSTEM_VERSION', 'DANIEL_CACHE_DIR',
+}
+
+
+def read_config(path: Path) -> dict[str, str]:
+    """A small data-only .env subset: KEY=value; never source shell code."""
+    result = {}
+    if not path.exists():
+        return result
+    for number, line in enumerate(path.read_text().splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        key, separator, value = line.partition('=')
+        if not separator or key.strip() not in KEYS:
+            raise ValueError(f'{path}:{number}: unknown setting (see .env.example)')
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        result[key.strip()] = value
+    return result
+
+
+def cpu_set(value: str) -> set[int]:
+    result = set()
+    if not value:
+        return result
+    for part in value.split(','):
+        bounds = part.split('-')
+        if len(bounds) not in (1, 2) or any(not b.isdecimal() for b in bounds):
+            raise ValueError('CPU sets must contain numbers/ranges, for example 0-3,8')
+        first, last = int(bounds[0]), int(bounds[-1])
+        if last < first or last > 65535:
+            raise ValueError('Invalid CPU range')
+        result.update(range(first, last + 1))
+    return result
+
+
+def make_environment(config: dict[str, str]) -> dict[str, str]:
+    env = os.environ.copy()
+    env.update({k: v for k, v in config.items() if k not in os.environ})
+    env['DANIEL_WORKSPACE'] = str(ROOT)
+    env['HOST_UID'], env['HOST_GID'] = str(os.getuid()), str(os.getgid())
+    env.setdefault('DANIEL_GPU_ID', '0')
+    env.setdefault('ROS_DOMAIN_ID', '77')
+    env.setdefault('ROBOT_IP', '172.16.0.2')
+    env.setdefault('DANIEL_XBOX_DEVICE', '/dev/input/js0')
+    env.setdefault('DANIEL_CACHE_DIR', str(ROOT / 'tmp/daniel-station/cache'))
+    env['DANIEL_CACHE_DIR'] = str(Path(env['DANIEL_CACHE_DIR']).expanduser().resolve())
+    available = set(os.sched_getaffinity(0))
+    realtime = cpu_set(env.get('DANIEL_RT_CPUS', ''))
+    workers = cpu_set(env.get('DANIEL_WORKER_CPUS', '')) or available - realtime
+    if not workers or not (workers | realtime) <= available:
+        raise ValueError('Configured CPUs are unavailable or leave no worker cores')
+    if workers & realtime:
+        raise ValueError('DANIEL_WORKER_CPUS must not overlap DANIEL_RT_CPUS')
+    env['DANIEL_WORKER_CPUS'] = ','.join(map(str, sorted(workers)))
+    return env
+
+
+def query(argv: list[str], env=None, timeout=8) -> tuple[int, str]:
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
+        return p.returncode, (p.stdout if p.returncode == 0 else p.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 127, str(exc)
+
+
+def read_text(path: Path) -> str:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ''
+
+
+def discover_d405(serial='', sysroot=Path('/sys/bus/usb/devices')) -> list[dict]:
+    found = []
+    for path in sorted(sysroot.glob('*')):
+        product = read_text(path / 'product')
+        vendor = read_text(path / 'idVendor').lower()
+        product_id = read_text(path / 'idProduct').lower()
+        if (vendor, product_id) != ('8086', '0b5b'):
+            continue
+        actual_serial = read_text(path / 'serial')
+        if serial and actual_serial != serial:
+            continue
+        bus, device = read_text(path / 'busnum'), read_text(path / 'devnum')
+        if bus.isdecimal() and device.isdecimal():
+            found.append({'product': product, 'serial': actual_serial,
+                          'device': f'/dev/bus/usb/{int(bus):03}/{int(device):03}'})
+    return found
+
+
+def doctor(env: dict, mode: str) -> dict:
+    checks = []
+
+    def check(name, ok, detail, required=True):
+        checks.append(dict(name=name, ok=bool(ok), required=required, detail=detail))
+
+    check('native_linux_x86_64', platform.system() == 'Linux' and
+          platform.machine() in ('x86_64', 'amd64'), platform.platform())
+    rc, version = query(['docker', 'compose', 'version', '--short'], env)
+    check('compose', rc == 0, version)
+    rc, info = query(['docker', 'info', '--format', '{{json .}}'], env)
+    try:
+        details = json.loads(info) if rc == 0 else {}
+    except json.JSONDecodeError:
+        details = {}
+    check('docker_engine', rc == 0 and details.get('OSType') == 'linux',
+          {k: details.get(k) for k in ('ServerVersion', 'OSType', 'CgroupVersion',
+                                       'SecurityOptions')} if details else info)
+    rc, endpoint = query(['docker', 'context', 'inspect', '--format',
+                          '{{json .Endpoints.docker.Host}}'], env)
+    endpoint = env.get('DOCKER_HOST') or endpoint.strip('"')
+    check('local_engine', rc == 0 and endpoint.startswith('unix://'), endpoint)
+    if mode == 'vision':
+        rc, gpu = query(['nvidia-smi', '-i', env['DANIEL_GPU_ID'],
+                         '--query-gpu=name,memory.total,driver_version,uuid',
+                         '--format=csv,noheader,nounits'], env)
+        check('selected_gpu', rc == 0, list(csv.reader(gpu.splitlines())) if rc == 0 else gpu)
+        check('gpu_container_runtime', 'nvidia' in details.get('Runtimes', {}),
+              'NVIDIA runtime registration; verify with the CUDA smoke check as well')
+    if mode == 'control':
+        check('preempt_rt', read_text(Path('/sys/kernel/realtime')) == '1',
+              f'kernel={platform.release()}, /sys/kernel/realtime='
+              f'{read_text(Path("/sys/kernel/realtime")) or "missing"}')
+        rootless = any('rootless' in x for x in details.get('SecurityOptions', []))
+        check('rootful_engine', details and not rootless,
+              'Real-time host scheduling requires a compatible rootful engine configuration')
+        check('realtime_cpus', bool(env.get('DANIEL_RT_CPUS')),
+              env.get('DANIEL_RT_CPUS') or 'Set CPU IDs after inspecting P/E-core topology')
+        check('robot_version_record', bool(env.get('DANIEL_ROBOT_SYSTEM_VERSION')),
+              env.get('DANIEL_ROBOT_SYSTEM_VERSION') or
+              'Record the actual robot system version and check source-stack compatibility')
+        check('timing_not_validated', False,
+              'These configuration checks do not validate real robot timing or motion', False)
+    return {'mode': mode, 'kernel': platform.release(),
+            'worker_cpus': env['DANIEL_WORKER_CPUS'],
+            'd405': discover_d405(env.get('DANIEL_D405_SERIAL', '')),
+            'checks': checks,
+            'passed': all(c['ok'] for c in checks if c['required'])}
+
+
+def compose_prefix(env, devices=False, gui=False) -> list[str]:
+    command = ['docker', 'compose', '--project-directory', str(ROOT),
+               '--env-file', '/dev/null', '-f', str(ROOT / 'compose.yaml')]
+    if devices:
+        cameras = discover_d405(env.get('DANIEL_D405_SERIAL', ''))
+        if len(cameras) != 1:
+            raise ValueError(f'Expected exactly one selected D405; found {len(cameras)}')
+        camera = Path(cameras[0]['device'])
+        joystick = Path(env['DANIEL_XBOX_DEVICE'])
+        for device in (camera, joystick):
+            if not device.exists() or not stat.S_ISCHR(device.stat().st_mode):
+                raise ValueError(f'Device is absent or not a character device: {device}')
+        env.update(DANIEL_D405_DEVICE=str(camera), DANIEL_USB_GID=str(camera.stat().st_gid),
+                   DANIEL_INPUT_GID=str(joystick.stat().st_gid))
+        command += ['-f', str(HERE / 'compose.devices.yaml')]
+    if gui:
+        display = env.get('DISPLAY', '')
+        if not display or not shutil.which('xauth'):
+            raise ValueError('GUI requires the station X11 DISPLAY and host xauth command')
+        # Only copy this display cookie, never xhost + or the entire host Xauthority.
+        result = subprocess.run(['xauth', 'nlist', display], capture_output=True, env=env)
+        if result.returncode or not result.stdout.strip():
+            raise ValueError('Cannot read the current display Xauthority cookie')
+        path = ROOT / 'tmp/daniel-station/xauthority'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b'')
+        path.chmod(0o600)
+        cookies = b'\n'.join(b'ffff' + line[4:] for line in result.stdout.splitlines()) + b'\n'
+        subprocess.run(['xauth', '-f', str(path), 'nmerge', '-'], input=cookies,
+                       stdout=subprocess.DEVNULL, check=True, env=env)
+        env['DANIEL_XAUTH_FILE'] = str(path)
+        command += ['-f', str(HERE / 'compose.gui.yaml')]
+    return command
+
+
+def container_path(path: str) -> str:
+    resolved = (ROOT / path).resolve()
+    try:
+        return str(CONTAINER_ROOT / resolved.relative_to(ROOT))
+    except ValueError as exc:
+        raise ValueError('Input paths must be inside the mounted thesis workspace') from exc
+
+
+def validate_build_inputs(services) -> None:
+    """Check the simple, local COPY form used by this project's Dockerfiles."""
+    missing = set()
+    if not (ROOT / 'compose.yaml').is_file():
+        missing.add('compose.yaml')
+    for service in services:
+        name = f'docker/Dockerfile.{service}'
+        dockerfile = ROOT / name
+        if not dockerfile.is_file():
+            missing.add(name)
+            continue
+        for number, line in enumerate(dockerfile.read_text().splitlines(), 1):
+            instruction, _, arguments = line.strip().partition(' ')
+            if instruction.upper() != 'COPY':
+                continue
+            if arguments.startswith(('[', '--')) or arguments.endswith('\\'):
+                raise ValueError(f'{name}:{number}: unsupported COPY form in build input check')
+            words = shlex.split(arguments)
+            if len(words) < 2 or any('$' in word or any(c in word for c in '*?[') for word in words[:-1]):
+                raise ValueError(f'{name}:{number}: unsupported COPY form in build input check')
+            for source in words[:-1]:
+                path = ROOT / source
+                if not (path.is_dir() if source.endswith('/') else path.is_file()):
+                    missing.add(source)
+    if missing:
+        lines = [f'Build inputs are missing from {ROOT}:']
+        for name in sorted(missing):
+            hint = ' (.txt suffix found; restore the original filename)' if (ROOT / (name + '.txt')).is_file() else ''
+            lines.append(f'  - {name}{hint}')
+        if any((ROOT / 'daniel_ws' / name).exists() for name in missing):
+            lines.append(f'Source files were found one level too deep under {ROOT / "daniel_ws"}.')
+        lines.append(f'Restore the complete repository in {ROOT}, so docker/ and the project source directories are siblings. Use git status to identify missing tracked files and git restore --source=HEAD -- <path> to recover them. Copying only docker/ and compose.yaml is insufficient.')
+        raise ValueError('\n'.join(lines))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--env-file', type=Path, default=HERE / '.env')
+    sub = parser.add_subparsers(dest='action', required=True)
+    p = sub.add_parser('doctor', help='Read-only host inspection; never contacts the robot')
+    p.add_argument('--mode', choices=('runtime', 'vision', 'control'), default='runtime')
+    p.add_argument('--json', action='store_true')
+    p = sub.add_parser('build', help='Build images only; no devices or robot connection')
+    p.add_argument('services', nargs='*', choices=SERVICES)
+    sub.add_parser('config', help='Render the base Compose configuration')
+    p = sub.add_parser('run', help='Run a command or shell in one selected environment')
+    p.add_argument('--devices', action='store_true', help='D405 and Xbox for runtime only')
+    p.add_argument('--gui', action='store_true', help='Station X11 for runtime only')
+    p.add_argument('service', choices=SERVICES)
+    p.add_argument('command', nargs=argparse.REMAINDER)
+    p = sub.add_parser('control', help='Explicitly start the local real robot controller')
+    p.add_argument('--controllers-yaml', required=True)
+    args = parser.parse_args(argv)
+    try:
+        if args.action == 'build':
+            validate_build_inputs(args.services or SERVICES)
+        env = make_environment(read_config(args.env_file))
+        if args.action == 'doctor':
+            report = doctor(env, args.mode)
+            if args.json:
+                print(json.dumps(report, indent=2, ensure_ascii=False))
+            else:
+                for c in report['checks']:
+                    label = 'PASS' if c['ok'] else ('FAIL' if c['required'] else 'NOTE')
+                    print(f'{label} {c["name"]}: {c["detail"]}')
+                print('D405:', report['d405'])
+            return 0 if report['passed'] else 2
+        if args.action == 'run' and (args.devices or args.gui) and args.service != 'runtime':
+            raise ValueError('--devices and --gui apply to runtime only')
+        if args.action == 'control':
+            report = doctor(env, 'control')
+            if not report['passed']:
+                print(json.dumps(report, indent=2, ensure_ascii=False))
+                return 2
+            source = (ROOT / args.controllers_yaml).resolve()
+            if not source.is_file():
+                raise ValueError('The measured session controllers.yaml file does not exist')
+            target = container_path(args.controllers_yaml)
+            command = ['python3', str(CONTAINER_ROOT / 'docker/control_entry.py'),
+                       '--robot-ip', env['ROBOT_IP'], '--controllers-yaml', target]
+        prefix = compose_prefix(env, getattr(args, 'devices', False), getattr(args, 'gui', False))
+        if args.action in ('build', 'run', 'control'):
+            Path(env['DANIEL_CACHE_DIR']).mkdir(parents=True, exist_ok=True)
+        if args.action == 'build':
+            command = prefix + ['build', *(args.services or SERVICES)]
+        elif args.action == 'config':
+            command = prefix + ['config']
+        elif args.action == 'control':
+            command = prefix + ['run', '--rm', '--no-deps', 'control', *command]
+        else:
+            payload = args.command
+            if payload[:1] == ['--']:
+                payload = payload[1:]
+            command = prefix + ['run', '--rm', '--no-deps', args.service, *(payload or ['bash'])]
+        return subprocess.call(command, env=env)
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        print(f'daniel-station: {exc}', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

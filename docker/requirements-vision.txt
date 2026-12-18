@@ -1,0 +1,10 @@
+# GPU PyTorch is installed separately from the official cu128 index.
+numpy==1.26.4
+scipy==1.17.1
+opencv-python-headless==4.11.0.86
+transformers==5.3.0
+scikit-learn==1.10.0
+kmeans-pytorch==0.3
+Pillow==10.2.0
+PyYAML==6.0.1
+pyrealsense2==2.59.2.11152

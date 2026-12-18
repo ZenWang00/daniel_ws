@@ -1,0 +1,25 @@
+{
+  "source_commit": "e9f54789b3e62c8bbe01772a3bd96bd581f6fb66",
+  "sha256": {
+    "README.md": "be533b0e8989c5a59dabc62cc044a79e44970e324480cfeccea97d30aa4da1f8",
+    "docs/shared-package.md": "2e70a6651dc7810b723845382ebdcda4c1dd75a388bf056d033aa970d422dc1f",
+    "pyproject.toml": "93b0a61f01499549fd33e7fefcf67172766f6584c7b2b41a4841e11027c0f61b",
+    "src/ssc_core/__init__.py": "08ed9d2ab7fa26b20db87b17c3184749bdc0349bada7d81f1754a8f8ad5b56f7",
+    "src/ssc_core/_ipc.py": "0c944c8bee3a94c95f68de2549b42039fa7d418551c7f9a54c89d1146b980eaa",
+    "src/ssc_core/_solver_math.py": "735415190e16d862daac7cda1844cf710151360134877e5c3f40c68ce1d6df52",
+    "src/ssc_core/_solver_worker.py": "19669fed00941d653dccf50d7879ffac1b3eaadf3bc15f24362f1b3b2267e81d",
+    "src/ssc_core/_test_doubles.py": "78db7588ef2b24fc78e4474b31ebf272227614c578838af4c008858541de4d30",
+    "src/ssc_core/archive.py": "56c70c186c8831e72edf2348c69f1779c6314f8e55a5b07ff2241a63a9c6fbc3",
+    "src/ssc_core/candidates.py": "8801d7780dc7de0ab210b07b997f158041abfecdd902cec88c4d6f70825f2a27",
+    "src/ssc_core/errors.py": "1e111efedeb7dbc868e913e36f384273fd9a7ff58ee0ae6e7548e5795ce4f2b5",
+    "src/ssc_core/fusion.py": "eec62e26c6ba2b2e8b73c3dacd6ddacdd1d4671223c23d453e6c58a066e5d177",
+    "src/ssc_core/host_constraints.py": "236f569e011b5f4974dbe4d00fa14a7f986c746552a16642c0b51ae253426f65",
+    "src/ssc_core/optimization.py": "40161f5bc65270136b4547d09eefa4abb864c3b8c7689722306e01f93d06d735",
+    "src/ssc_core/policy.py": "9a40c6f3ffa98e40ebe53ad3992b27a3dab2e07c7d6f821d26af847db0a9875d",
+    "src/ssc_core/py.typed": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "src/ssc_core/records.py": "13f8a9c95c204f0a417b06e714dec34cc3e9270da7034c0ad1a548118eac8b3b",
+    "src/ssc_core/registry.py": "8603d10772280c9c6114cefd90f7a38003c9f7fcff49e737cec4adc63a3d5032",
+    "src/ssc_core/replay.py": "e496982f269b5bb28fe09c0c36d9e1cc281277133b2e685dc77b957366a2f312",
+    "src/ssc_core/validation.py": "12b271c927c446796f875b157c55d3598d9d140660b013d13a23bf58c7946fa0"
+  }
+}

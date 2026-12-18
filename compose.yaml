@@ -1,0 +1,106 @@
+name: daniel_ws
+
+x-workspace: &workspace
+  type: bind
+  source: ${DANIEL_WORKSPACE:-/home/marcomaccarini/shared/daniel_ws}
+  target: /workspace/daniel_ws
+
+x-cache: &cache
+  type: bind
+  source: ${DANIEL_CACHE_DIR:-/home/marcomaccarini/shared/daniel_ws/tmp/daniel-station/cache}
+  target: /home/daniel/.cache
+
+x-runtime: &runtime
+  image: daniel/thesis-runtime:jazzy
+  build:
+    context: .
+    dockerfile: docker/Dockerfile.runtime
+    target: franka
+    args:
+      HOST_UID: ${HOST_UID:-1000}
+      HOST_GID: ${HOST_GID:-1000}
+  init: true
+  stdin_open: true
+  tty: true
+  working_dir: /workspace/daniel_ws
+  network_mode: host
+  environment:
+    ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-77}
+    RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+    ROS_LOCALHOST_ONLY: "0"
+    PYTHONPATH: /workspace/daniel_ws/franka_stream
+    OPENBLAS_NUM_THREADS: "1"
+    OMP_NUM_THREADS: "2"
+  volumes: [*workspace, *cache]
+  command: [bash]
+
+services:
+  runtime:
+    <<: *runtime
+    profiles: [runtime]
+    cpuset: ${DANIEL_WORKER_CPUS:-}
+    cpus: ${DANIEL_RUNTIME_CPUS:-4}
+    mem_limit: ${DANIEL_RUNTIME_MEMORY:-16g}
+
+  control:
+    <<: *runtime
+    profiles: [control]
+    # No CPU quota for the real-time loop. Choose physical cores on the station.
+    cpuset: ${DANIEL_RT_CPUS:-}
+    cap_add: [SYS_NICE, IPC_LOCK]
+    ulimits:
+      rtprio: {soft: 99, hard: 99}
+      memlock: {soft: -1, hard: -1}
+    # An explicit station.py control command supplies the launch arguments.
+
+  vision:
+    image: daniel/thesis-vision:cu128
+    profiles: [vision]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.vision
+      args:
+        HOST_UID: ${HOST_UID:-1000}
+        HOST_GID: ${HOST_GID:-1000}
+    init: true
+    stdin_open: true
+    tty: true
+    working_dir: /workspace/daniel_ws
+    cpuset: ${DANIEL_WORKER_CPUS:-}
+    cpus: ${DANIEL_VISION_CPUS:-8}
+    mem_limit: ${DANIEL_VISION_MEMORY:-32g}
+    shm_size: 2g
+    environment:
+      HF_HOME: /home/daniel/.cache/huggingface
+      TORCH_HOME: /home/daniel/.cache/torch
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "4"
+    volumes: [*workspace, *cache]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${DANIEL_GPU_ID:-0}"]
+              capabilities: [gpu]
+    command: [bash]
+
+  offline:
+    image: daniel/thesis-offline:py312
+    profiles: [offline]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.offline
+      args:
+        HOST_UID: ${HOST_UID:-1000}
+        HOST_GID: ${HOST_GID:-1000}
+    init: true
+    stdin_open: true
+    tty: true
+    working_dir: /workspace/daniel_ws
+    cpuset: ${DANIEL_WORKER_CPUS:-}
+    cpus: ${DANIEL_RUNTIME_CPUS:-4}
+    mem_limit: ${DANIEL_RUNTIME_MEMORY:-16g}
+    volumes: [*workspace, *cache]
+    command: [bash]

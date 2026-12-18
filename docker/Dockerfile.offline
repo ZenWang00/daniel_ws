@@ -1,0 +1,37 @@
+# syntax=docker/dockerfile:1
+FROM ubuntu:24.04
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ARG HOST_UID=1000
+ARG HOST_GID=1000
+ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+    DANIEL_VENV=/opt/daniel/offline \
+    PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -m venv "$DANIEL_VENV" \
+    && "$DANIEL_VENV/bin/python" -m pip install --no-cache-dir \
+      setuptools==75.8.0 wheel==0.45.1 numpy==1.26.4 scipy==1.11.4 pytest==7.4.4
+COPY semantic-shared-control/pyproject.toml semantic-shared-control/README.md /opt/daniel/core-source/
+COPY semantic-shared-control/docs/shared-package.md /opt/daniel/core-source/docs/shared-package.md
+COPY semantic-shared-control/src/ssc_core/ /opt/daniel/core-source/src/ssc_core/
+COPY Grasp-Pose-Generation/offline/ /opt/daniel/offline-source/
+COPY docker/offline-core-manifest.json /opt/daniel/manifests/offline-core.json
+COPY docker/verify-offline-core.py /usr/local/lib/daniel/verify-offline-core.py
+# The verified package inputs equal the existing Git URL pin. Install that local
+# copy to avoid requesting credentials for a private repo inside the build.
+RUN python3 /usr/local/lib/daniel/verify-offline-core.py /opt/daniel/core-source \
+      /opt/daniel/offline-source /opt/daniel/manifests/offline-core.json \
+    && "$DANIEL_VENV/bin/python" -m pip install --no-cache-dir --no-build-isolation --no-deps \
+      /opt/daniel/core-source /opt/daniel/offline-source \
+    && "$DANIEL_VENV/bin/python" -m pip check \
+    && "$DANIEL_VENV/bin/python" -m pip freeze > /opt/daniel/manifests/offline-python.txt
+COPY docker/create-user.sh /usr/local/lib/daniel/create-user.sh
+COPY docker/entrypoint.sh /usr/local/bin/daniel-entrypoint
+RUN bash /usr/local/lib/daniel/create-user.sh "$HOST_UID" "$HOST_GID" \
+    && chmod 0755 /usr/local/bin/daniel-entrypoint
+ENV HOME=/home/daniel PATH=/opt/daniel/offline/bin:$PATH
+WORKDIR /workspace/daniel_ws
+USER daniel
+ENTRYPOINT ["/usr/local/bin/daniel-entrypoint"]
+CMD ["bash"]

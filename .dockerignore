@@ -1,0 +1,27 @@
+# Only build inputs are sent to Docker. Live code/data is mounted at runtime.
+**
+!docker/
+!docker/**
+!franka_stream/
+!franka_stream/franka_stream/
+!franka_stream/franka_stream/**
+!camera_calibration/
+!camera_calibration/robot_state_reader.cpp
+!semantic-shared-control/
+!semantic-shared-control/pyproject.toml
+!semantic-shared-control/README.md
+!semantic-shared-control/docs/
+!semantic-shared-control/docs/shared-package.md
+!semantic-shared-control/src/
+!semantic-shared-control/src/**
+!Grasp-Pose-Generation/
+!Grasp-Pose-Generation/offline/
+!Grasp-Pose-Generation/offline/**
+**/.git
+**/.env
+**/.env.*
+**/__pycache__
+**/.pytest_cache
+**/*.pyc
+**/*.pem
+**/*.key

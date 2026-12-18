@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.16)
+project(daniel_passive_reader LANGUAGES CXX)
+find_package(Franka REQUIRED)
+add_executable(robot_state_reader robot_state_reader.cpp)
+target_compile_features(robot_state_reader PRIVATE cxx_std_17)
+target_link_libraries(robot_state_reader PRIVATE Franka::Franka)
+install(TARGETS robot_state_reader RUNTIME DESTINATION bin)

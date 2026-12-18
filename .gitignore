@@ -1,0 +1,45 @@
+# Station-only settings and credentials
+.env
+.env.*
+!.env*.example
+!.env*.template
+**/ssh_config
+**/known_hosts
+id_rsa
+id_ed25519
+*.pem
+*.key
+
+# Private calibration, captures, logs and model caches
+/camera_calibration/baselines/
+/tmp/
+/log/
+/logs/
+/output/
+/data/
+/cache/
+/.cache/
+*.pt
+*.pth
+*.onnx
+*.zip
+*.zip.sha256
+
+# Local build products and Python environments
+**/build/
+**/install/
+**/venv*/
+**/.venv*/
+**/__pycache__/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+*.py[cod]
+.DS_Store
+
+# Leftovers from prior Drive downloads
+/docker/Dockerfile.*.txt
+/daniel_ws/
+/SOURCE-MANIFEST.json
+/docker/package_station.py
+/docker/tests/test_package_station.py
