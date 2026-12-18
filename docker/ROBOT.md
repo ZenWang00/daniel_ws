@@ -95,7 +95,9 @@ python3 docker/station.py client --devices python franka_stream/pencil_mugs_capt
 ## D405、Xbox 和 X11
 
 `--devices` 按 sysfs 的 D405 VID/PID（`8086:0b5b`）及可选 `DANIEL_D405_SERIAL` 找到实际 USB 节点，
-只映射它和 `DANIEL_XBOX_DEVICE`（默认 `/dev/input/js0`）。设备对应的组 ID 一并传入，
+只映射它和 `DANIEL_XBOX_DEVICE`（默认 `auto`）。自动选择具有项目所需摇杆轴和 LB 的唯一手柄，
+跳过键盘的 Consumer Control 接口；存在多个符合条件的手柄时需指定宿主设备路径。
+手柄在容器内统一映射为 `/dev/input/js0`，与宿主上的编号无关。设备对应的组 ID 一并传入，
 SDK 使用 RSUSB 后端，不依赖原模板的 `/dev/video0–11` 列表。
 多台 D405 必须指定序列号。插拔后 USB 编号可能改变，应退出容器并重新启动。
 宿主需要已有可用的 RealSense/手柄设备权限；检查不会自动改 udev。
@@ -116,15 +118,25 @@ python3 docker/station.py run --devices runtime python docker/verify_camera.py
 `nonzero_depth_percent` 是最后一帧有深度值的像素比例；如果为零，说明帧流已到达，
 还需检查物体距离和场景，不能据此认定深度测量正常。此检查不验证标定精度。
 
+先列出 station 上的设备及名称，`MATCH` 表示具备所需摇杆轴和 LB，`SKIP` 表示不符合：
+
+```bash
+python3 docker/station.py gamepads
+```
+
+旧版 `docker/.env` 可能仍固定为 `/dev/input/js0`，它有时是键盘接口。
+将这一项改为 `DANIEL_XBOX_DEVICE=auto`，或用下面命令临时覆盖；更新源码后无需重建镜像。
 手柄使用已有的输入预览模式，命令不加 `--live`：
 
 ```bash
-python3 docker/station.py run --devices runtime python franka_stream/xbox_teleop.py
+DANIEL_XBOX_DEVICE=auto python3 docker/station.py run --devices runtime python franka_stream/xbox_teleop.py
 ```
 
 应看到设备名称和 `PREVIEW: USB input only`。左摇杆上下对应 `X`、左右对应 `Y`，
 右摇杆上下对应 `Z`，按下/松开 LB 时 `LB=1/0` 切换。回中后 X/Y/Z 应在死区内归零，
 用 `Ctrl+C` 退出。这验证项目使用的三个轴和 LB，未覆盖其余按键/扳机。
+若有多个 `MATCH`，将命令中的 `auto` 换成目标手柄的宿主路径，例如 `/dev/input/js1`；
+不需要为容器内的 `xbox_teleop.py` 另加设备参数。插拔手柄后重新启动容器以刷新映射。
 
 ```bash
 # 只读手柄预览，不连接机器人。

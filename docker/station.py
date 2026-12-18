@@ -12,6 +12,7 @@ import platform
 import shlex
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -73,7 +74,7 @@ def make_environment(config: dict[str, str]) -> dict[str, str]:
     env.setdefault('ROS_DOMAIN_ID', '77')
     env.setdefault('ROBOT_IP', '172.16.0.2')
     env.setdefault('DANIEL_ROBOT_PC_IP', '192.168.50.1')
-    env.setdefault('DANIEL_XBOX_DEVICE', '/dev/input/js0')
+    env.setdefault('DANIEL_XBOX_DEVICE', 'auto')
     env.setdefault('DANIEL_CACHE_DIR', str(ROOT / 'tmp/daniel-station/cache'))
     env['DANIEL_CACHE_DIR'] = str(Path(env['DANIEL_CACHE_DIR']).expanduser().resolve())
     available = set(os.sched_getaffinity(0))
@@ -171,6 +172,67 @@ def discover_d405(serial='', sysroot=Path('/sys/bus/usb/devices')) -> list[dict]
     return found
 
 
+def decode_input_bitmap(value: str, word_bits: int | None = None) -> int:
+    """Linux sysfs emits unpadded unsigned-long words, highest word first."""
+    word_bits = struct.calcsize('L') * 8 if word_bits is None else word_bits
+    words = value.split()
+    if word_bits not in (32, 64) or not words:
+        raise ValueError('Missing or invalid input capability bitmap')
+    result = 0
+    for word in words:
+        if any(c not in '0123456789abcdefABCDEF' for c in word):
+            raise ValueError('Invalid input capability bitmap')
+        number = int(word, 16)
+        if number >= (1 << word_bits):
+            raise ValueError('Input capability word exceeds native word size')
+        result = (result << word_bits) | number
+    return result
+
+
+def discover_gamepads(sysroot=Path('/sys/class/input')) -> list[dict]:
+    """Inspect joydev capabilities without opening input devices or needing root."""
+    found = []
+    paths = sorted((p for p in sysroot.glob('js*') if p.name[2:].isdecimal()),
+                   key=lambda p: int(p.name[2:]))
+    for path in paths:
+        device = path / 'device'
+        name = read_text(device / 'name') or 'Unknown input device'
+        try:
+            axes = decode_input_bitmap(read_text(device / 'capabilities/abs'))
+            buttons = decode_input_bitmap(read_text(device / 'capabilities/key'))
+            # Same Linux event codes required by franka_stream/xbox_input.py.
+            missing = [label for label, bits, code in (
+                ('ABS_X', axes, 0x00), ('ABS_Y', axes, 0x01),
+                ('ABS_RY', axes, 0x04), ('LB (BTN_TL)', buttons, 0x136),
+            ) if not bits & (1 << code)]
+            compatible = not missing
+            detail = 'Required stick axes and LB present' if compatible else 'Missing ' + ', '.join(missing)
+        except ValueError as exc:
+            compatible, detail = False, str(exc)
+        found.append(dict(device=f'/dev/input/{path.name}', name=name,
+                          compatible=compatible, detail=detail))
+    return found
+
+
+def select_gamepad(setting: str, gamepads: list[dict]) -> dict:
+    eligible = [pad for pad in gamepads if pad['compatible']]
+    if setting == 'auto':
+        if len(eligible) == 1:
+            return eligible[0]
+        reason = f'Expected exactly one compatible gamepad; found {len(eligible)}.'
+    else:
+        device = str(Path(setting).expanduser().resolve())
+        selected = next((pad for pad in gamepads if pad['device'] == device), None)
+        if selected and selected['compatible']:
+            return selected
+        reason = f'DANIEL_XBOX_DEVICE={setting} is not a compatible gamepad.'
+    details = '\n'.join(f'  {pad["device"]}: {pad["name"]} — {pad["detail"]}' for pad in gamepads)
+    hint = ('Use DANIEL_XBOX_DEVICE=auto to select the compatible gamepad.' if len(eligible) == 1 else
+            'Set DANIEL_XBOX_DEVICE to the intended compatible /dev/input/jsN path.' if eligible else
+            'Connect/pair the Xbox controller to the station and check that Linux exposes a joystick node.')
+    raise ValueError(f'{reason}\n{details or "  No /dev/input/jsN devices found."}\n{hint}')
+
+
 def doctor(env: dict, mode: str) -> dict:
     checks = []
 
@@ -237,12 +299,16 @@ def compose_prefix(env, devices=False, gui=False) -> list[str]:
         if len(cameras) != 1:
             raise ValueError(f'Expected exactly one selected D405; found {len(cameras)}')
         camera = Path(cameras[0]['device'])
-        joystick = Path(env['DANIEL_XBOX_DEVICE'])
+        gamepad = select_gamepad(env.get('DANIEL_XBOX_DEVICE', 'auto'), discover_gamepads())
+        joystick = Path(gamepad['device'])
         for device in (camera, joystick):
             if not device.exists() or not stat.S_ISCHR(device.stat().st_mode):
                 raise ValueError(f'Device is absent or not a character device: {device}')
-        env.update(DANIEL_D405_DEVICE=str(camera), DANIEL_USB_GID=str(camera.stat().st_gid),
+        env.update(DANIEL_D405_DEVICE=str(camera), DANIEL_XBOX_DEVICE=str(joystick),
+                   DANIEL_USB_GID=str(camera.stat().st_gid),
                    DANIEL_INPUT_GID=str(joystick.stat().st_gid))
+        print(f'[daniel-devices] {gamepad["name"]}: {joystick} -> container /dev/input/js0',
+              file=sys.stderr, flush=True)
         command += ['-f', str(HERE / 'compose.devices.yaml')]
     if gui:
         display = env.get('DISPLAY', '')
@@ -314,6 +380,7 @@ def main(argv=None):
     p = sub.add_parser('doctor', help='Read-only host inspection; never contacts the robot')
     p.add_argument('--mode', choices=('runtime', 'vision', 'client', 'control'), default='runtime')
     p.add_argument('--json', action='store_true')
+    sub.add_parser('gamepads', help='List host joystick names and required axes/LB; no Docker or robot access')
     p = sub.add_parser('build', help='Build images only; no devices or robot connection')
     p.add_argument('services', nargs='*', choices=SERVICES)
     sub.add_parser('config', help='Render the base Compose configuration')
@@ -330,6 +397,14 @@ def main(argv=None):
     p.add_argument('--controllers-yaml', required=True)
     args = parser.parse_args(argv)
     try:
+        if args.action == 'gamepads':
+            gamepads = discover_gamepads()
+            for pad in gamepads:
+                label = 'MATCH' if pad['compatible'] else 'SKIP'
+                print(f'{label} {pad["device"]}: {pad["name"]} — {pad["detail"]}')
+            if not gamepads:
+                print('No joystick nodes found. Connect/pair the Xbox controller to the station.')
+            return 0
         if args.action == 'build':
             validate_build_inputs(args.services or SERVICES)
         env = make_environment(read_config(args.env_file))

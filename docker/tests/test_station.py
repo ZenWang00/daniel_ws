@@ -3,7 +3,9 @@ import io
 import json
 import os
 from pathlib import Path
+import stat
 import tempfile
+from types import SimpleNamespace
 import unittest
 import xml.etree.ElementTree as ET
 from unittest.mock import patch
@@ -133,6 +135,55 @@ class StationTests(unittest.TestCase):
             found = station.discover_d405('two', root)
             self.assertEqual(len(found), 1)
             self.assertEqual(found[0]['device'], '/dev/bus/usb/002/006')
+
+    def test_devices_map_selected_host_gamepad_with_its_group(self):
+        env = {'DANIEL_XBOX_DEVICE': 'auto'}
+        pads = [dict(device='/dev/input/js0', name='Keyboard', compatible=False, detail='Missing axes'),
+                dict(device='/dev/input/js1', name='Xbox', compatible=True, detail='Required axes/LB')]
+        def device_stat(path):
+            groups = {'/dev/bus/usb/002/006': 46, '/dev/input/js1': 109}
+            return SimpleNamespace(st_mode=stat.S_IFCHR | 0o660, st_gid=groups[str(path)])
+        with patch.object(station, 'discover_d405', return_value=[{'device': '/dev/bus/usb/002/006'}]), \
+             patch.object(station, 'discover_gamepads', return_value=pads), \
+             patch.object(Path, 'exists', return_value=True), \
+             patch.object(Path, 'stat', device_stat), patch('sys.stderr', io.StringIO()):
+            command = station.compose_prefix(env, devices=True)
+        self.assertIn(str(station.HERE / 'compose.devices.yaml'), command)
+        self.assertEqual(env['DANIEL_XBOX_DEVICE'], '/dev/input/js1')
+        self.assertEqual(env['DANIEL_INPUT_GID'], '109')
+        self.assertEqual(env['DANIEL_USB_GID'], '46')
+
+    def test_old_keyboard_setting_refuses_before_container_launch(self):
+        pads = [dict(device='/dev/input/js0', name='Keyboard', compatible=False, detail='Missing axes'),
+                dict(device='/dev/input/js1', name='Xbox', compatible=True, detail='Required axes/LB')]
+        error = io.StringIO()
+        with patch.object(station, 'make_environment', return_value={'DANIEL_XBOX_DEVICE': '/dev/input/js0'}), \
+             patch.object(station, 'discover_d405', return_value=[{'device': '/dev/bus/usb/002/006'}]), \
+             patch.object(station, 'discover_gamepads', return_value=pads), \
+             patch.object(station.subprocess, 'call') as launch, patch('sys.stderr', error):
+            self.assertEqual(station.main(['run', '--devices', 'runtime', 'python',
+                                           'franka_stream/xbox_teleop.py']), 2)
+        launch.assert_not_called()
+        self.assertIn('DANIEL_XBOX_DEVICE=auto', error.getvalue())
+        self.assertIn('/dev/input/js1', error.getvalue())
+
+    def test_gamepad_listing_does_not_load_config_or_start_docker(self):
+        pads = [dict(device='/dev/input/js1', name='Xbox', compatible=True, detail='Required axes/LB')]
+        output = io.StringIO()
+        with patch.object(station, 'discover_gamepads', return_value=pads), \
+             patch.object(station, 'read_config') as config, \
+             patch.object(station.subprocess, 'call') as launch, patch('sys.stdout', output):
+            self.assertEqual(station.main(['gamepads']), 0)
+        config.assert_not_called()
+        launch.assert_not_called()
+        self.assertIn('MATCH /dev/input/js1: Xbox', output.getvalue())
+
+    def test_gamepad_environment_overrides_old_config_without_changing_it(self):
+        config = {'DANIEL_XBOX_DEVICE': '/dev/input/js0'}
+        with patch.dict(os.environ, {'DANIEL_XBOX_DEVICE': 'auto'}, clear=True):
+            env = station.make_environment(config)
+        self.assertEqual(env['DANIEL_XBOX_DEVICE'], 'auto')
+        self.assertEqual(config['DANIEL_XBOX_DEVICE'], '/dev/input/js0')
 
     def test_control_refuses_before_any_container_launch(self):
         with patch.object(station, 'make_environment', return_value={}), \
