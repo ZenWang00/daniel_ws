@@ -31,6 +31,9 @@ checkout franka_description "$FRANKA_DESCRIPTION_REV" src/franka_description
 set +u
 source /opt/ros/jazzy/setup.bash
 set -u
+# This stage runs as root but inherits HOME=/home/daniel from the runtime image.
+# Keep build-time rosdep state out of the non-root runtime user's home.
+export ROS_HOME=/root/.ros
 if [[ ! -f /etc/ros/rosdep/sources.list.d/20-default.list ]]; then rosdep init; fi
 rosdep update --rosdistro jazzy
 # Restrict discovery as well as selection: --packages-up-to also traverses

@@ -49,6 +49,16 @@ python3 docker/station.py client
 它不自动启动 M70q 的控制器。客户端与 M70q 应使用相同 ROS domain 和兼容的
 `franka_msgs`；当前镜像消息来自原仓库记录的 `franka_ros2 v3.5.3`。
 
+可以先检查容器的 ROS 初始化和日志写入，这一步不需要 M70q 上的控制器运行：
+
+```bash
+python3 docker/station.py run runtime python -c "import rclpy; rclpy.init(); n=rclpy.create_node('daniel_ros_check'); n.get_logger().info('ROS_INIT_OK'); n.destroy_node(); rclpy.shutdown()"
+```
+
+应输出 `ROS_INIT_OK`。运行时的 `ROS_HOME` 和 `ROS_LOG_DIR` 使用已挂载的可写缓存，
+默认日志保存在 station 的 `tmp/daniel-station/cache/ros/log/`。旧镜像中
+`/home/daniel/.ros` 的权限不会影响这个路径；拉取 Compose 更新后重新运行容器即可。
+
 M70q 上的控制器已由操作者启动时，可以接收已有位姿，不发送运动目标：
 
 ```bash
@@ -65,6 +75,8 @@ bash franka_stream/franka.sh desk
 ```
 
 这会通过 M70q 建立浏览器代理，打开控制箱的 Desk。网络检查阶段只查看状态。
+Desk 页面与 M70q 上的 ROS 控制器是两个独立环节：打开网页不会启动控制器，
+FCI 已激活也不表示 ROS 位姿话题已经开始发布。
 `bash franka_stream/franka.sh start` 是原仓库的显式控制启动命令：它在 M70q
 启动驱动、夹爪与 holding controller，不能用作连通性检查。已有控制环境正常时，
 迁移客户端不需要重新运行 `deploy`。

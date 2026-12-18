@@ -28,6 +28,9 @@ x-runtime: &runtime
     ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-77}
     RMW_IMPLEMENTATION: rmw_fastrtps_cpp
     ROS_LOCALHOST_ONLY: "0"
+    # Persist ROS state in the writable user cache, including for existing images.
+    ROS_HOME: /home/daniel/.cache/ros
+    ROS_LOG_DIR: /home/daniel/.cache/ros/log
     PYTHONPATH: /workspace/daniel_ws/franka_stream
     OPENBLAS_NUM_THREADS: "1"
     OMP_NUM_THREADS: "2"
