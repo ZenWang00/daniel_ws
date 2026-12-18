@@ -28,6 +28,12 @@ grants passwordless sudo or needs the host Docker socket.
   system image or the old robot PC's exact installation. Build args accept only
   full commit SHAs, and installed source/dependency records are retained in
   `/opt/daniel/manifests`.
+  The single-arm build limits both colcon discovery and rosdep input to ten
+  source packages, including the vendored `realtime_tools`. It omits only the
+  optional `franka_mobile` and `franka_example_controllers` application keys;
+  the project's launch uses its own controller configuration. Gazebo, mobile
+  sensors and the ZED kit are outside this profile, including their test-only
+  dependency paths. The selected package list is recorded in the image manifest.
 - D405 runtime: [librealsense v2.59.2](https://github.com/realsenseai/librealsense/tree/v2.59.2),
   commit `e535e2445cfd00c31f67761ec13e0f99cb31c2dc`, explicitly built with
   `FORCE_RSUSB_BACKEND=ON`. This uses the selected USB device rather than

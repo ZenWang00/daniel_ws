@@ -22,15 +22,37 @@ source /opt/ros/jazzy/setup.bash
 set -u
 if [[ ! -f /etc/ros/rosdep/sources.list.d/20-default.list ]]; then rosdep init; fi
 rosdep update --rosdistro jazzy
-# Restrict dependency installation and compilation to the single-arm stack.
-# The upstream repository also contains mobile, Gazebo and other sensors.
-mapfile -t package_paths < <(colcon list --packages-up-to franka_stream franka_bringup franka_gripper --paths-only)
-test "${#package_paths[@]}" -gt 0
+# Restrict discovery as well as selection: --packages-up-to also traverses
+# upstream test dependencies even when CMake BUILD_TESTING is disabled.
+package_paths=(
+  src/libfranka
+  src/franka_description
+  src/franka_ros2/realtime_tools/realtime_tools
+  src/franka_ros2/franka_msgs
+  src/franka_ros2/franka_hardware
+  src/franka_ros2/franka_semantic_components
+  src/franka_ros2/franka_robot_state_broadcaster
+  src/franka_ros2/franka_gripper
+  src/franka_ros2/franka_bringup
+  src/franka_stream
+)
+package_names=()
+for path in "${package_paths[@]}"; do
+  test -f "$path/package.xml" || { echo "Missing single-arm package: $path" >&2; exit 2; }
+  package_names+=("${path##*/}")
+done
+discovered=$(colcon list --paths "${package_paths[@]}" --names-only | LC_ALL=C sort)
+expected=$(printf '%s\n' "${package_names[@]}" | LC_ALL=C sort)
+[[ "$discovered" == "$expected" ]] || { echo 'Single-arm package discovery does not match the build profile' >&2; exit 2; }
+# franka_bringup declares these optional applications as exec dependencies.
+# Our single-arm launch and custom controller configuration do not use them.
+optional_app_keys=(franka_mobile franka_example_controllers)
 apt-get update
 rosdep install --from-paths "${package_paths[@]}" --ignore-src --rosdistro jazzy -y \
+  --skip-keys "${optional_app_keys[*]}" \
   -t build -t buildtool -t build_export -t buildtool_export -t exec
 CMAKE_BUILD_PARALLEL_LEVEL="$BUILD_JOBS" colcon build --merge-install \
-  --executor sequential --packages-up-to franka_stream franka_bringup franka_gripper \
+  --paths "${package_paths[@]}" --packages-select "${package_names[@]}" --executor sequential \
   --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DBUILD_TESTS=OFF \
                -DBUILD_EXAMPLES=OFF -DBUILD_DOCUMENTATION=OFF
 set +u
@@ -41,12 +63,16 @@ cmake -S /opt/daniel/reader -B /opt/daniel/reader/build \
 cmake --build /opt/daniel/reader/build --parallel "$BUILD_JOBS"
 cmake --install /opt/daniel/reader/build
 mkdir -p /opt/daniel/manifests
-python3 - <<'PY'
+DANIEL_FRANKA_SOURCE_PACKAGES="${package_names[*]}" \
+DANIEL_FRANKA_OPTIONAL_APPS="${optional_app_keys[*]}" python3 - <<'PY'
 import json, os
 from pathlib import Path
 keys = ("FRANKA_ROS2_REV", "LIBFRANKA_REV", "FRANKA_DESCRIPTION_REV")
 Path('/opt/daniel/manifests/franka-sources.json').write_text(json.dumps(
-    {"qualification": "candidate; verify robot firmware before use", **{k: os.environ[k] for k in keys}},
+    {"qualification": "candidate; verify robot firmware before use", **{k: os.environ[k] for k in keys},
+     "build_profile": "single-arm",
+     "source_packages": os.environ['DANIEL_FRANKA_SOURCE_PACKAGES'].split(),
+     "omitted_optional_applications": os.environ['DANIEL_FRANKA_OPTIONAL_APPS'].split()},
     indent=2) + '\n')
 PY
 dpkg-query -W > /opt/daniel/manifests/dpkg.txt
