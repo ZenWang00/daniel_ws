@@ -100,6 +100,32 @@ SDK 使用 RSUSB 后端，不依赖原模板的 `/dev/video0–11` 列表。
 多台 D405 必须指定序列号。插拔后 USB 编号可能改变，应退出容器并重新启动。
 宿主需要已有可用的 RealSense/手柄设备权限；检查不会自动改 udev。
 
+### Docker 内的相机和手柄验收
+
+两者均插在 station。以下检查不连接 ROS，也不向机器人发送运动或夹爪命令；
+相机检查期间先退出其他正在采集 D405 的程序。
+
+```bash
+python3 docker/station.py run --devices runtime python docker/verify_camera.py
+```
+
+它按项目的 `1280×720 / 30 Hz` 模式读取 30 组彩色和深度帧，检查帧编号更新，
+成功时打印 `D405_STREAM_OK`。在 station 的 `tmp/daniel-station/camera-check/`
+打开 `color.png` 和 `depth-preview.png` 查看画面；`depth.png` 保留原始 uint16 深度，
+`report.json` 记录深度比例与转换尺度。重复检查会覆盖该目录内这四个检查文件。
+`nonzero_depth_percent` 是最后一帧有深度值的像素比例；如果为零，说明帧流已到达，
+还需检查物体距离和场景，不能据此认定深度测量正常。此检查不验证标定精度。
+
+手柄使用已有的输入预览模式，命令不加 `--live`：
+
+```bash
+python3 docker/station.py run --devices runtime python franka_stream/xbox_teleop.py
+```
+
+应看到设备名称和 `PREVIEW: USB input only`。左摇杆上下对应 `X`、左右对应 `Y`，
+右摇杆上下对应 `Z`，按下/松开 LB 时 `LB=1/0` 切换。回中后 X/Y/Z 应在死区内归零，
+用 `Ctrl+C` 退出。这验证项目使用的三个轴和 LB，未覆盖其余按键/扳机。
+
 ```bash
 # 只读手柄预览，不连接机器人。
 python3 docker/station.py run --devices runtime \
