@@ -49,6 +49,7 @@ FROM runtime AS franka
 USER root
 ARG FRANKA_ROS2_REV=6cedf7f1a2ca280c433f643eae697be23eb2a15e
 ARG LIBFRANKA_REV=3cc708cafa1cdba49ceaab536a14216dfb7bf48a
+ARG LIBFRANKA_TAG=0.20.5
 ARG FRANKA_DESCRIPTION_REV=7aeeddc449edf8d62b594f9e36a81da53e7796f9
 ARG BUILD_JOBS=4
 COPY docker/build-franka.sh /usr/local/lib/daniel/build-franka.sh
@@ -56,6 +57,7 @@ COPY docker/reader-CMakeLists.txt /opt/daniel/reader/CMakeLists.txt
 COPY camera_calibration/robot_state_reader.cpp /opt/daniel/reader/robot_state_reader.cpp
 COPY franka_stream/franka_stream/ /opt/daniel/franka_ws/src/franka_stream/
 RUN FRANKA_ROS2_REV="$FRANKA_ROS2_REV" LIBFRANKA_REV="$LIBFRANKA_REV" \
+    LIBFRANKA_TAG="$LIBFRANKA_TAG" \
     FRANKA_DESCRIPTION_REV="$FRANKA_DESCRIPTION_REV" BUILD_JOBS="$BUILD_JOBS" \
     bash /usr/local/lib/daniel/build-franka.sh
 USER daniel

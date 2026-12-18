@@ -28,6 +28,12 @@ grants passwordless sudo or needs the host Docker socket.
   system image or the old robot PC's exact installation. Build args accept only
   full commit SHAs, and installed source/dependency records are retained in
   `/opt/daniel/manifests`.
+  The libfranka checkout also fetches the explicit `0.20.5` release tag, which
+  its CMake packaging needs for `git describe`. The tag must resolve to the
+  pinned commit; changing `LIBFRANKA_REV` requires a matching `LIBFRANKA_TAG`.
+  This libfranka revision passed local CMake configuration, a full Release
+  build, temporary-prefix installation and shared-library loading on Ubuntu
+  24.04 with GCC 13 and ROS Jazzy. This does not verify the full Docker image.
   The single-arm build limits both colcon discovery and rosdep input to ten
   source packages, including the vendored `realtime_tools`. It omits only the
   optional `franka_mobile` and `franka_example_controllers` application keys;

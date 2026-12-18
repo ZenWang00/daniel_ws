@@ -4,18 +4,29 @@ for name in FRANKA_ROS2_REV LIBFRANKA_REV FRANKA_DESCRIPTION_REV; do
   [[ "${!name}" =~ ^[0-9a-f]{40}$ ]] || { echo "$name must be an exact commit SHA" >&2; exit 2; }
 done
 [[ "${BUILD_JOBS:-4}" =~ ^[1-9][0-9]*$ ]] || exit 2
+: "${LIBFRANKA_TAG:?LIBFRANKA_TAG must name the pinned libfranka release}"
 checkout() {
-  local repo=$1 revision=$2 target=$3
+  local repo=$1 revision=$2 target=$3 tag=${4:-}
   git init -q "$target"
   git -C "$target" remote add origin "https://github.com/frankarobotics/$repo.git"
   git -C "$target" fetch --depth 1 origin "$revision"
   git -C "$target" checkout --detach FETCH_HEAD
   test "$(git -C "$target" rev-parse HEAD)" = "$revision"
+  if [[ -n "$tag" ]]; then
+    # libfranka's CMake packaging runs git describe even when tests are off.
+    # A shallow SHA fetch does not include the required release tag.
+    git check-ref-format "refs/tags/$tag"
+    git -C "$target" fetch --depth 1 origin "refs/tags/$tag:refs/tags/$tag"
+    [[ "$(git -C "$target" rev-parse "refs/tags/$tag^{commit}")" == "$revision" ]] || {
+      echo "$repo tag $tag does not match pinned commit $revision" >&2
+      return 2
+    }
+  fi
   git -C "$target" submodule update --init --recursive --depth 1
 }
 cd /opt/daniel/franka_ws
 checkout franka_ros2 "$FRANKA_ROS2_REV" src/franka_ros2
-checkout libfranka "$LIBFRANKA_REV" src/libfranka
+checkout libfranka "$LIBFRANKA_REV" src/libfranka "$LIBFRANKA_TAG"
 checkout franka_description "$FRANKA_DESCRIPTION_REV" src/franka_description
 set +u
 source /opt/ros/jazzy/setup.bash
@@ -67,7 +78,7 @@ DANIEL_FRANKA_SOURCE_PACKAGES="${package_names[*]}" \
 DANIEL_FRANKA_OPTIONAL_APPS="${optional_app_keys[*]}" python3 - <<'PY'
 import json, os
 from pathlib import Path
-keys = ("FRANKA_ROS2_REV", "LIBFRANKA_REV", "FRANKA_DESCRIPTION_REV")
+keys = ("FRANKA_ROS2_REV", "LIBFRANKA_REV", "LIBFRANKA_TAG", "FRANKA_DESCRIPTION_REV")
 Path('/opt/daniel/manifests/franka-sources.json').write_text(json.dumps(
     {"qualification": "candidate; verify robot firmware before use", **{k: os.environ[k] for k in keys},
      "build_profile": "single-arm",
