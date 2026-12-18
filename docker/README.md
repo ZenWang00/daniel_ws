@@ -12,9 +12,9 @@ station 固定目录为 `/home/marcomaccarini/shared/daniel_ws`，
 在终端的 `$` 提示符下执行：
 
 ```bash
-daniel_setup="$(mktemp)"
-curl -fsSL https://raw.githubusercontent.com/ZenWang00/daniel_ws/main/docker/connect_git.py -o "$daniel_setup" && python3 "$daniel_setup"
 cd /home/marcomaccarini/shared/daniel_ws
+curl -fsSL https://raw.githubusercontent.com/ZenWang00/daniel_ws/main/docker/connect_git.py -o docker/connect_git.py
+python3 docker/connect_git.py
 ```
 
 脚本连接公开仓库、获取最新代码，并在 `.git/` 中保存覆盖前的源码差异。
