@@ -3,6 +3,83 @@
 先按 `docker/README.md` 完成安装；以下命令都在
 `/home/marcomaccarini/shared/daniel_ws` 执行。
 
+## station 连接原来的 M70q
+
+正常迁移路径是 `station → M70q 控制电脑 → Franka 控制箱 → FR3`。
+station 替换之前的个人电脑，M70q 上已能工作的控制环境继续使用。
+仓库原来的默认参数是：
+
+| 设备或参数 | 值 |
+| --- | --- |
+| M70q 的 SSH 目标 | `franka@192.168.50.1` |
+| station 专用网卡地址 | `192.168.50.2/24`，沿用原客户端地址时确保原电脑已移出这条链路 |
+| 控制箱地址，供 M70q 使用 | `172.16.0.2` |
+| ROS domain | `77` |
+
+下面是当前 station 的 Type-C 网卡 `enx6c1ff771faf0` 的配置示例。
+其他机器先用 `nmcli device status` 核对接口名；这不是通用网卡名称。
+创建命令只执行一次，配置名已存在时先查看该配置。
+
+```bash
+sudo nmcli connection add type ethernet ifname enx6c1ff771faf0 con-name daniel-franka-client ipv4.method manual ipv4.addresses 192.168.50.2/24 ipv4.never-default yes ipv4.dad-timeout 2000 ipv6.method disabled connection.autoconnect no
+sudo nmcli --wait 15 connection up daniel-franka-client
+ip route get 192.168.50.1
+ping -I enx6c1ff771faf0 -c 3 -W 2 192.168.50.1
+ssh -o ConnectTimeout=5 franka@192.168.50.1 'hostname'
+```
+
+路由应显示 `dev enx6c1ff771faf0 src 192.168.50.2`。`never-default`
+让此配置只服务机器人网段；地址冲突检测失败时，先处理冲突再继续。
+如果此前在同一网卡启用了 `daniel-franka-direct`（`172.16.0.1/24`），
+启用上面的 client 配置会切换该网卡的活动连接，无需删除其他网络配置。
+
+上述检查只确认网络与 SSH。普通 SSH 登录密码使用 M70q 原来那个账号的密码；
+旧电脑上的 SSH 密钥不会随源码仓库自动迁移。
+
+Docker 客户端检查：
+
+```bash
+python3 docker/station.py doctor --mode client
+python3 docker/station.py client
+```
+
+`doctor --mode client` 检查本机 Docker 和到 M70q 的直连路由，不要求 station
+运行 PREEMPT_RT，也不替代 SSH 或真实 ROS 通信测试。`client` 在现有 runtime
+镜像中设置 Fast DDS 网卡并执行给定命令；省略命令时进入 shell。
+它不自动启动 M70q 的控制器。客户端与 M70q 应使用相同 ROS domain 和兼容的
+`franka_msgs`；当前镜像消息来自原仓库记录的 `franka_ros2 v3.5.3`。
+
+M70q 上的控制器已由操作者启动时，可以接收已有位姿，不发送运动目标：
+
+```bash
+python3 docker/station.py client python franka_stream/franka_client.py pose
+```
+
+### Desk 与原来的控制流程
+
+SSH/浏览器管理在 station 宿主机执行。安装所需的主机 SSH 客户端和浏览器后，
+可以沿用原来的 Desk 入口：
+
+```bash
+bash franka_stream/franka.sh desk
+```
+
+这会通过 M70q 建立浏览器代理，打开控制箱的 Desk。网络检查阶段只查看状态。
+`bash franka_stream/franka.sh start` 是原仓库的显式控制启动命令：它在 M70q
+启动驱动、夹爪与 holding controller，不能用作连通性检查。已有控制环境正常时，
+迁移客户端不需要重新运行 `deploy`。
+
+双杯实验使用本轮 `controllers.yaml` 和 `load_gripper=false` 的会话启动方式。
+原仓库通用 `start` 不会自动加载该会话参数，不应直接替代双杯实验的启动流程。
+M70q 已按对应会话启动后，station 上涉及 ROS 的程序改用 `client`，例如：
+
+```bash
+python3 docker/station.py client --devices python franka_stream/pencil_mugs_capture.py --robot-source ros --robot-frame base --calibration camera_calibration/baselines/local/calibration.json --output tmp/daniel-capture-01
+```
+
+此处标定文件须替换为适用于当前安装关系的实际文件；输出目录应是新目录。
+视觉、角色准备等不连接 ROS 的阶段仍使用 `run vision` 或 `run runtime`。
+
 ## D405、Xbox 和 X11
 
 `--devices` 按 sysfs 的 D405 VID/PID（`8086:0b5b`）及可选 `DANIEL_D405_SERIAL` 找到实际 USB 节点，
@@ -24,7 +101,10 @@ python3 docker/station.py run --devices --gui runtime
 `--gui` 使用 station 的 X11 会话，需要主机已有 `xauth`；远程 SSH 的显示转发需另行配置。
 Intel 集显可以继续承担桌面，视觉服务仅使用指定 NVIDIA GPU。
 
-## 本地实机流程
+## 可选方案：station 替代 M70q 直接运行 FCI
+
+下面只适用于另行选择的直连部署：`station → Franka 控制箱`，由 station
+承担实时控制。仅替换原客户端电脑时，无需执行这一节的 `control` 检查或启动命令。
 
 所有输出目录应使用新的路径。固定相机与机器人基座的相对位置一旦改变，
 原标定不能代表新安装关系；用于实机的标定需完成独立精度验证。

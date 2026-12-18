@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,8 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
+import xml.etree.ElementTree as ET
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -23,6 +26,7 @@ KEYS = {
     'DANIEL_WORKER_CPUS', 'DANIEL_RUNTIME_CPUS', 'DANIEL_VISION_CPUS',
     'DANIEL_RUNTIME_MEMORY', 'DANIEL_VISION_MEMORY', 'DANIEL_D405_SERIAL',
     'DANIEL_XBOX_DEVICE', 'DANIEL_ROBOT_SYSTEM_VERSION', 'DANIEL_CACHE_DIR',
+    'DANIEL_ROBOT_PC_IP',
 }
 
 
@@ -68,6 +72,7 @@ def make_environment(config: dict[str, str]) -> dict[str, str]:
     env.setdefault('DANIEL_GPU_ID', '0')
     env.setdefault('ROS_DOMAIN_ID', '77')
     env.setdefault('ROBOT_IP', '172.16.0.2')
+    env.setdefault('DANIEL_ROBOT_PC_IP', '192.168.50.1')
     env.setdefault('DANIEL_XBOX_DEVICE', '/dev/input/js0')
     env.setdefault('DANIEL_CACHE_DIR', str(ROOT / 'tmp/daniel-station/cache'))
     env['DANIEL_CACHE_DIR'] = str(Path(env['DANIEL_CACHE_DIR']).expanduser().resolve())
@@ -95,6 +100,57 @@ def read_text(path: Path) -> str:
         return path.read_text().strip()
     except OSError:
         return ''
+
+
+def robot_pc_route(env: dict) -> dict[str, str]:
+    """Resolve the local client interface without contacting the robot PC."""
+    target = str(ipaddress.IPv4Address(env['DANIEL_ROBOT_PC_IP']))
+    rc, output = query(['ip', '-j', '-4', 'route', 'get', target], env)
+    if rc:
+        raise ValueError(f'Cannot inspect route to robot PC {target}: {output}')
+    try:
+        routes = json.loads(output)
+        route = routes[0]
+        source = str(ipaddress.IPv4Address(route.get('prefsrc') or route.get('src')))
+        device = route['dev']
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+        raise ValueError(f'No usable IPv4 interface towards robot PC {target}: {output}') from exc
+    if (route.get('gateway') or route.get('nexthops') or 'linkdown' in route.get('flags', []) or
+            route.get('type', 'unicast') != 'unicast' or not device or device == 'lo' or
+            source == target or ipaddress.IPv4Address(source).is_loopback):
+        raise ValueError(
+            f'Robot PC {target} needs a direct local network route for this client profile; '
+            f'found dev={device}, source={source}, gateway={route.get("gateway", "none")}. '
+            'Configure the station adapter connected to the robot PC first.')
+    return {'robot_pc': target, 'source': source, 'device': device}
+
+
+def write_client_profile(env: dict, route: dict) -> str:
+    """Mirror franka_stream/setup.bash's UDP interface binding in the cache mount."""
+    source = str(ipaddress.IPv4Address(route['source']))
+    root = ET.Element('profiles', xmlns='http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles')
+    descriptor = ET.SubElement(ET.SubElement(root, 'transport_descriptors'), 'transport_descriptor')
+    ET.SubElement(descriptor, 'transport_id').text = 'daniel_robot_link'
+    ET.SubElement(descriptor, 'type').text = 'UDPv4'
+    ET.SubElement(ET.SubElement(descriptor, 'interfaceWhiteList'), 'address').text = source
+    participant = ET.SubElement(root, 'participant', profile_name='daniel_robot_link',
+                                is_default_profile='true')
+    rtps = ET.SubElement(participant, 'rtps')
+    ET.SubElement(ET.SubElement(rtps, 'userTransports'), 'transport_id').text = 'daniel_robot_link'
+    ET.SubElement(rtps, 'useBuiltinTransports').text = 'false'
+    relative = Path('franka_stream') / f'fastdds-client-{source}.xml'
+    path = Path(env['DANIEL_CACHE_DIR']) / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            ET.ElementTree(root).write(stream, encoding='utf-8', xml_declaration=True)
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return str(Path('/home/daniel/.cache') / relative)
 
 
 def discover_d405(serial='', sysroot=Path('/sys/bus/usb/devices')) -> list[dict]:
@@ -137,6 +193,14 @@ def doctor(env: dict, mode: str) -> dict:
                           '{{json .Endpoints.docker.Host}}'], env)
     endpoint = env.get('DOCKER_HOST') or endpoint.strip('"')
     check('local_engine', rc == 0 and endpoint.startswith('unix://'), endpoint)
+    if mode == 'client':
+        try:
+            check('robot_pc_route', True, robot_pc_route(env))
+        except ValueError as exc:
+            check('robot_pc_route', False, str(exc))
+        check('peer_not_tested', False,
+              'Routing only: this check does not contact the robot PC or test SSH/ROS 2. '
+              'The existing robot PC runs the real-time controller.', False)
     if mode == 'vision':
         rc, gpu = query(['nvidia-smi', '-i', env['DANIEL_GPU_ID'],
                          '--query-gpu=name,memory.total,driver_version,uuid',
@@ -248,7 +312,7 @@ def main(argv=None):
     parser.add_argument('--env-file', type=Path, default=HERE / '.env')
     sub = parser.add_subparsers(dest='action', required=True)
     p = sub.add_parser('doctor', help='Read-only host inspection; never contacts the robot')
-    p.add_argument('--mode', choices=('runtime', 'vision', 'control'), default='runtime')
+    p.add_argument('--mode', choices=('runtime', 'vision', 'client', 'control'), default='runtime')
     p.add_argument('--json', action='store_true')
     p = sub.add_parser('build', help='Build images only; no devices or robot connection')
     p.add_argument('services', nargs='*', choices=SERVICES)
@@ -258,7 +322,11 @@ def main(argv=None):
     p.add_argument('--gui', action='store_true', help='Station X11 for runtime only')
     p.add_argument('service', choices=SERVICES)
     p.add_argument('command', nargs=argparse.REMAINDER)
-    p = sub.add_parser('control', help='Explicitly start the local real robot controller')
+    p = sub.add_parser('client', help='Run a ROS client in runtime; the existing robot PC controls Franka')
+    p.add_argument('--devices', action='store_true', help='Map the local D405 and Xbox')
+    p.add_argument('--gui', action='store_true', help='Use the station X11 display')
+    p.add_argument('command', nargs=argparse.REMAINDER)
+    p = sub.add_parser('control', help='Start a local FCI controller (not used with the existing robot PC)')
     p.add_argument('--controllers-yaml', required=True)
     args = parser.parse_args(argv)
     try:
@@ -277,6 +345,8 @@ def main(argv=None):
             return 0 if report['passed'] else 2
         if args.action == 'run' and (args.devices or args.gui) and args.service != 'runtime':
             raise ValueError('--devices and --gui apply to runtime only')
+        if args.action == 'client':
+            client_route = robot_pc_route(env)
         if args.action == 'control':
             report = doctor(env, 'control')
             if not report['passed']:
@@ -289,7 +359,7 @@ def main(argv=None):
             command = ['python3', str(CONTAINER_ROOT / 'docker/control_entry.py'),
                        '--robot-ip', env['ROBOT_IP'], '--controllers-yaml', target]
         prefix = compose_prefix(env, getattr(args, 'devices', False), getattr(args, 'gui', False))
-        if args.action in ('build', 'run', 'control'):
+        if args.action in ('build', 'run', 'client', 'control'):
             Path(env['DANIEL_CACHE_DIR']).mkdir(parents=True, exist_ok=True)
         if args.action == 'build':
             command = prefix + ['build', *(args.services or SERVICES)]
@@ -297,6 +367,16 @@ def main(argv=None):
             command = prefix + ['config']
         elif args.action == 'control':
             command = prefix + ['run', '--rm', '--no-deps', 'control', *command]
+        elif args.action == 'client':
+            profile = write_client_profile(env, client_route)
+            payload = args.command[1:] if args.command[:1] == ['--'] else args.command
+            print(f'[daniel-client] ROS_DOMAIN_ID={env["ROS_DOMAIN_ID"]}; '
+                  f'DDS on {client_route["source"]} ({client_route["device"]}); '
+                  f'robot PC {client_route["robot_pc"]}', flush=True)
+            command = prefix + ['run', '--rm', '--no-deps',
+                                '-e', 'FASTRTPS_DEFAULT_PROFILES_FILE=' + profile,
+                                '-e', 'FASTDDS_DEFAULT_PROFILES_FILE=' + profile,
+                                'runtime', *(payload or ['bash'])]
         else:
             payload = args.command
             if payload[:1] == ['--']:

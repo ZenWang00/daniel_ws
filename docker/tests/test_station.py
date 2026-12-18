@@ -1,9 +1,11 @@
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location('daniel_station', Path(__file__).resolve().parents[1] / 'station.py')
@@ -12,6 +14,81 @@ SPEC.loader.exec_module(station)
 
 
 class StationTests(unittest.TestCase):
+    def test_client_refuses_lab_gateway_before_container_or_cache_write(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cache = Path(folder) / 'cache'
+            env = {'DANIEL_CACHE_DIR': str(cache), 'DANIEL_ROBOT_PC_IP': '192.168.50.1'}
+            route = [{'dst': '192.168.50.1', 'gateway': '10.11.42.1',
+                      'dev': 'enx0c3796c62174', 'prefsrc': '10.11.42.129'}]
+            error = io.StringIO()
+            with patch.object(station, 'make_environment', return_value=env), \
+                 patch.object(station, 'query', return_value=(0, json.dumps(route))), \
+                 patch.object(station.subprocess, 'call') as launch, patch('sys.stderr', error):
+                self.assertEqual(station.main(['client', 'python', 'franka_stream/franka_client.py', 'pose']), 2)
+            launch.assert_not_called()
+            self.assertFalse(cache.exists())
+            self.assertIn('gateway=10.11.42.1', error.getvalue())
+
+    def test_client_route_rejects_invalid_or_local_routes(self):
+        for reply in ('not JSON', '[]', '{}', '[null]',
+                      '[{"dev":"eth0"}]',
+                      '[{"dev":"eth0","prefsrc":"192.168.50.2","flags":["linkdown"]}]',
+                      '[{"dev":"lo","type":"local","prefsrc":"192.168.50.1"}]'):
+            with self.subTest(reply=reply), \
+                 patch.object(station, 'query', return_value=(0, reply)), self.assertRaises(ValueError):
+                station.robot_pc_route({'DANIEL_ROBOT_PC_IP': '192.168.50.1'})
+        with patch.object(station, 'query', return_value=(2, 'Network is unreachable')), \
+             self.assertRaisesRegex(ValueError, 'Network is unreachable'):
+            station.robot_pc_route({'DANIEL_ROBOT_PC_IP': '192.168.50.1'})
+
+    def test_client_uses_cache_mount_and_literal_payload_without_local_control(self):
+        with tempfile.TemporaryDirectory() as folder:
+            env = {'DANIEL_CACHE_DIR': folder, 'DANIEL_ROBOT_PC_IP': '192.168.50.1',
+                   'ROS_DOMAIN_ID': '77'}
+            route = [{'dst': '192.168.50.1', 'dev': 'enx6c1ff771faf0', 'prefsrc': '192.168.50.2'}]
+            payload = ['python', '-c', 'print("$HOME")']
+            with patch.object(station, 'make_environment', return_value=env), \
+                 patch.object(station, 'query', return_value=(0, json.dumps(route))), \
+                 patch.object(station, 'doctor') as doctor, \
+                 patch.object(station.subprocess, 'call', return_value=0) as launch:
+                self.assertEqual(station.main(['client', '--', *payload]), 0)
+            doctor.assert_not_called()
+            argv = launch.call_args.args[0]
+            self.assertEqual(argv[-4:], ['runtime', *payload])
+            self.assertNotIn('control', argv)
+            mounted_file = next(a.partition('=')[2] for a in argv if a.startswith('FASTRTPS_DEFAULT_PROFILES_FILE='))
+            relative = Path(mounted_file).relative_to('/home/daniel/.cache')
+            profile = ET.parse(Path(folder) / relative)
+            ns = {'dds': 'http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles'}
+            self.assertEqual(profile.findtext('.//dds:interfaceWhiteList/dds:address', namespaces=ns), '192.168.50.2')
+            self.assertEqual(profile.findtext('.//dds:useBuiltinTransports', namespaces=ns), 'false')
+            self.assertEqual(profile.find('dds:participant', ns).get('is_default_profile'), 'true')
+            self.assertEqual(len(list((Path(folder) / 'franka_stream').iterdir())), 1)
+
+    def test_client_doctor_checks_route_without_realtime_or_peer_contact(self):
+        route = [{'dst': '192.168.50.1', 'dev': 'enx6c1ff771faf0', 'prefsrc': '192.168.50.2'}]
+        def fake_query(argv, env=None):
+            if argv[:3] == ['docker', 'compose', 'version']:
+                return 0, '5.5.0'
+            if argv[:2] == ['docker', 'info']:
+                return 0, '{"OSType":"linux"}'
+            if argv[:3] == ['docker', 'context', 'inspect']:
+                return 0, '"unix:///var/run/docker.sock"'
+            if argv == ['ip', '-j', '-4', 'route', 'get', '192.168.50.1']:
+                return 0, json.dumps(route)
+            raise AssertionError(f'Unexpected external command: {argv}')
+        with patch.object(station, 'query', side_effect=fake_query), \
+             patch.object(station.platform, 'system', return_value='Linux'), \
+             patch.object(station.platform, 'machine', return_value='x86_64'), \
+             patch.object(station, 'discover_d405', return_value=[]):
+            report = station.doctor({'DANIEL_ROBOT_PC_IP': '192.168.50.1', 'DANIEL_WORKER_CPUS': '0,1'}, 'client')
+        self.assertTrue(report['passed'])
+        checks = {c['name']: c for c in report['checks']}
+        self.assertNotIn('preempt_rt', checks)
+        self.assertNotIn('realtime_cpus', checks)
+        self.assertNotIn('robot_version_record', checks)
+        self.assertFalse(checks['peer_not_tested']['required'])
+
     def test_workers_exclude_realtime_cores(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(os, 'sched_getaffinity', return_value={0, 1, 2, 3}):
             env = station.make_environment({'DANIEL_RT_CPUS': '0-1'})
