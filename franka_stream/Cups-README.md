@@ -31,7 +31,7 @@ CUPS_MODEL=gpt-6-astra
 ```
 
 未配置模型时使用上述默认值；已有 `CUPS_MODEL` 配置仍然优先，不会被更新代码覆盖。
-本次 mask 筛选更新只修改挂载的 Python 源码和配置模板，已有可用镜像时 `git pull` 后重启即可，
+本次 mask 筛选及采点参数修正只修改挂载的 Python 源码和配置模板，已有可用镜像时 `git pull` 后重启即可，
 不需要重新 build 或下载模型。
 
 下面命令中的标定路径是既有基线的示例；使用 station 上实际保留的文件。
@@ -84,6 +84,10 @@ SAM 先对这份冻结的 RGB-D 分割，再将原图和编号 mask 图册交给
 Luna 使用 `reasoning_effort=none`，只选择任务可能涉及的已有 mask 编号，不决定最终目标或语义权重。
 相关的整物体和部件 mask 可以同时保留，例如杯身与把手；DINO 只在保留的 mask 内采点，
 Astra 再按原规则选择每只杯子的整物体 mask、一个关键点和语义权重。
+采点使用原三杯任务的有效配置：每个 mask 最多 8 个 DINO 聚类候选，随后用
+2.5 cm 带宽的全局 MeanShift 合并。带宽不是严格的点间最小距离；重叠部件 mask
+可能贡献重复位置，合并后数量由实际几何分布决定，不保证每只杯子固定几个候选。
+此前迁移误用了通用配置的 5 个候选/6 cm 带宽，现已修正。
 两次 API 调用都只在初始化发生，等待期间预览继续更新；保持场景静止到初始化完成。
 小模型请求超时为 30 秒，失败、空结果或无效编号会停止初始化并保存诊断，不回退到全图采点。
 
@@ -132,8 +136,19 @@ Luna 和 Astra 都不重新调用，ID 和语义权重保留。一次尝试内�
 `numbered_masks.png` 和 `mask_selection_prompt.json` 保存小模型看到的编号图册及任务证据；
 `mask_selection.json` 保存选择结果、实际模型、源帧摘要和调用耗时；
 失败诊断另存为 `mask_selection_error.json`。
-`numbered_keypoints.png`、`semantic_prompt.json`、`cup_semantics.json` 继续保存后段 Astra 的证据和结果。
-`events.jsonl` 分别记录 SAM、mask 筛选、关键点生成和语义选择的耗时。
+关键点日志区分三个阶段：
+
+- `raw_keypoints.png`：每个保留 mask 的采点结果，尚未 MeanShift 合并；`R` 编号只用于诊断。
+- `numbered_keypoints.png`：合并后的全部候选，也是提交给 Astra 的编号图。
+- `semantic_prompt.json`、`cup_semantics.json`：Astra 的输入及最终选择；每只物理杯子仍只选一个跟踪点。
+
+`keypoint_diagnostics.json` 保存合并前后全部候选的像素/基座坐标、来源 mask、
+最终编号到原始候选的对应关系、各阶段数量、有效参数及其基线来源、同帧摘要。
+逐 mask 记录总像素、有效深度像素、工作区内像素，以及各坐标轴上下界排除数量；
+各轴可能排除同一像素，不能将这些数量相加。工作区边界没有因采点修正而扩大。
+两张候选图和这份报告在 Astra 调用前即保存；后段 API 失败、没有可用候选以及
+无需 API 的 `--check` 也能留下采点诊断。`--check` 使用全部 masks，不代表任务筛选结果。
+终端打印合并前后数量；`events.jsonl` 记录阶段数量、最终选点编号及各阶段耗时。
 筛选只限制关键点候选，原始 RGB-D、标定、完整 mask 几何及 GraspNet 环境碰撞上下文保留。
 
 控制核心保持原方程与参数，包括 7 cm pre-grasp 偏移、5 cm A 门控、5 mm/3° 到位容差。

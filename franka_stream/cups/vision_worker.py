@@ -6,8 +6,11 @@ import json
 import numpy as np
 
 
-DEFAULT_CONFIG = dict(device="cuda", seed=0, num_candidates_per_mask=5,
-                      min_dist_bt_keypoints=.06, max_mask_ratio=.5,
+# The cup_pair_scene entry applies task_config(base, "cup_tray") in the original
+# master-thesis-workspace@7f1d398. Use its effective task values, not generic YAML.
+KEYPOINT_CONFIG_SOURCE = "master-thesis-workspace@7f1d398:ReKepLab/ReKep/task_config.py:cup_tray"
+DEFAULT_CONFIG = dict(device="cuda", seed=0, num_candidates_per_mask=8,
+                      min_dist_bt_keypoints=.025, max_mask_ratio=.5,
                       bounds_min=[-.2, -1., -.2], bounds_max=[1., .8, 1.2])
 
 
@@ -119,14 +122,22 @@ class VisionWorker:
             frame = self.initial
             result = model.propose(frame, selected)
             members = result["mask_members"]
-            if not members or any(i not in selected for i in members):
+            if (result["candidates"] and not members) or any(i not in selected for i in members):
                 raise ValueError("Keypoint memberships must use only selected masks")
+            diagnostics = dict(result["keypoint_diagnostics"],
+                               frame_id=frame["frame_id"], captured_at=frame["captured_at"],
+                               frame_sha256=self.initial_digest,
+                               selected_mask_ids=list(selected),
+                               parameter_source=KEYPOINT_CONFIG_SOURCE)
             self.proposed = True
             self.proposal_members = members
             return dict(frame_id=frame["frame_id"], captured_at=frame["captured_at"],
                         frame_sha256=self.initial_digest, candidates=result["candidates"],
+                        keypoint_diagnostics=diagnostics,
                         mask_members={str(k): v for k, v in result["mask_members"].items()}), {
-                            "numbered_rgb": result["numbered_rgb"], "rgb": frame["views"][0]["rgb"]}
+                            "numbered_rgb": result["numbered_rgb"],
+                            "raw_numbered_rgb": result["raw_numbered_rgb"],
+                            "rgb": frame["views"][0]["rgb"]}
         if op == "initialize":
             if self.initial is None or not self.proposed or self.ids is not None:
                 raise ValueError("Initialize exactly once after proposal")

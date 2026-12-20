@@ -298,7 +298,9 @@ class Experiment:
         start = time.monotonic()
         selected = self.future(select_cups, proposal['payload'], proposal['arrays'], self.directory,
                                api_config, status='Selecting cup keypoints and semantic priors')
-        self.log('semantics_ready', frame_id=frame['frame_id'], duration_seconds=time.monotonic()-start)
+        self.log('semantics_ready', frame_id=frame['frame_id'], selected_count=len(selected),
+                 selected_keypoint_ids=[item['keypoint_index'] for item in selected],
+                 duration_seconds=time.monotonic()-start)
         self.ids = [item['keypoint_index'] for item in selected]
         self.names = [item['object_name'] for item in selected]
         self.weights = [item['weight'] for item in selected]
@@ -315,9 +317,34 @@ class Experiment:
     def propose(self, segmented, mask_ids, status):
         """Reuse the worker's frozen SAM snapshot, never a newer preview frame."""
         payload = segmented['payload']
-        return self.exchange(self.vision, 'propose', dict(
+        response = self.exchange(self.vision, 'propose', dict(
             frame_id=payload['frame_id'], captured_at=payload['captured_at'],
             frame_sha256=payload['frame_sha256'], selected_mask_ids=mask_ids), status=status)
+        proposal, arrays = response['payload'], response['arrays']
+        diagnostics = proposal['keypoint_diagnostics']
+        for key in ('frame_id', 'captured_at', 'frame_sha256'):
+            if proposal[key] != payload[key] or diagnostics[key] != payload[key]:
+                raise ValueError('Keypoint diagnostics do not match the frozen segmentation frame')
+        # Persist before Astra, including --check and empty proposals. IPC arrays are transient.
+        from PIL import Image
+        files = dict(raw_candidates_image='raw_keypoints.png',
+                     merged_candidates_image='numbered_keypoints.png')
+        Image.fromarray(arrays['raw_numbered_rgb']).save(self.directory/files['raw_candidates_image'])
+        Image.fromarray(arrays['numbered_rgb']).save(self.directory/files['merged_candidates_image'])
+        report = dict(diagnostics, files=files, mask_members=proposal['mask_members'],
+                      task_mask_selection_tested=not self.args.check)
+        atomic_json(self.directory/'keypoint_diagnostics.json', report)
+        counts = diagnostics['counts']
+        self.log('keypoint_proposal_diagnostics', frame_id=payload['frame_id'],
+                 counts=counts, effective_config=diagnostics['effective_config'],
+                 report='keypoint_diagnostics.json')
+        print(f"Keypoints: {counts['raw_candidates']} before merge -> "
+              f"{counts['merged_candidates']} for Astra; "
+              f"diagnostics: {self.directory / 'keypoint_diagnostics.json'}", flush=True)
+        if not proposal['candidates']:
+            raise ValueError('SAM proposals contain no valid workspace keypoints; '
+                             'see keypoint_diagnostics.json for depth/workspace filtering')
+        return response
 
     def loop(self):
         pending_frame = None

@@ -16,7 +16,7 @@ from cups.vision_worker import frame_digest, frame_from_request
 
 
 class EndToEndTests(unittest.TestCase):
-    def exercise(self, live, *, check=False, mask_error=False):
+    def exercise(self, live, *, check=False, mask_error=False, semantic_error=False, no_points=False):
         with tempfile.TemporaryDirectory() as directory:
             args = argparse.Namespace(session=directory, calibration='unused', device='unused',
                 api_config=None, live=live, check=check, headless=True,
@@ -132,8 +132,16 @@ class EndToEndTests(unittest.TestCase):
                     self.assertEqual(payload['selected_mask_ids'], [1, 2] if check else [1])
                     for key in ('frame_id', 'captured_at', 'frame_sha256'):
                         self.assertEqual(payload[key], segmented[0][key])
-                    return dict(frame_id=payload['frame_id'], mask_members={'1': [7]},
-                        candidates=[dict(id=7, world=goal[:3].tolist(), pixel_rc=[16, 16])]), dict(
+                    source = {k: payload[k] for k in ('frame_id', 'captured_at', 'frame_sha256')}
+                    diagnostics = dict(source, schema_version=1,
+                        selected_mask_ids=payload['selected_mask_ids'],
+                        effective_config=dict(num_candidates_per_mask=8, min_dist_bt_keypoints=.025),
+                        counts=dict(raw_candidates=0 if no_points else 2, merged_candidates=0 if no_points else 1),
+                        per_mask=[], raw_candidates=[], final_candidates=[])
+                    return dict(source, keypoint_diagnostics=diagnostics,
+                        mask_members={} if no_points else {'1': [7]},
+                        candidates=[] if no_points else [dict(id=7, world=goal[:3].tolist(), pixel_rc=[16, 16])]), dict(
+                            raw_numbered_rgb=selected_frame[0]['arrays']['rgb'],
                             numbered_rgb=selected_frame[0]['arrays']['rgb'], rgb=selected_frame[0]['arrays']['rgb'])
                 if op == 'initialize':
                     stages.append(op)
@@ -161,6 +169,12 @@ class EndToEndTests(unittest.TestCase):
             def semantics(*args):
                 stages.append('semantic')
                 semantic_calls.append(1)
+                # Proposal evidence must already survive an API error or refusal.
+                self.assertTrue((Path(directory)/'keypoint_diagnostics.json').is_file())
+                self.assertTrue((Path(directory)/'raw_keypoints.png').is_file())
+                self.assertTrue((Path(directory)/'numbered_keypoints.png').is_file())
+                if semantic_error:
+                    raise ValueError('Cup semantic evidence is insufficient')
                 return [dict(keypoint_index=7, mask_id=1, weight=1., object_name='cup_01')]
 
             workers = [threading.Thread(target=serve, args=(directory, kind, handler), daemon=True)
@@ -187,7 +201,10 @@ class EndToEndTests(unittest.TestCase):
                     from PIL import Image
                     np.testing.assert_array_equal(np.asarray(Image.open(Path(directory)/'initial_rgb.png')),
                                                   frame['arrays']['rgb'])
-                    if check:
+                    if no_points:
+                        with self.assertRaisesRegex(ValueError, 'no valid workspace keypoints'):
+                            experiment.check(frame) if check else experiment.initialize(frame)
+                    elif check:
                         experiment.check(frame)
                         checks = json.loads((Path(directory)/'checks.json').read_text())
                         self.assertFalse(checks['task_mask_selection']['tested'])
@@ -196,10 +213,35 @@ class EndToEndTests(unittest.TestCase):
                     elif mask_error:
                         with self.assertRaisesRegex(ValueError, 'No relevant masks'):
                             experiment.initialize(frame)
+                    elif semantic_error:
+                        with self.assertRaisesRegex(ValueError, 'semantic evidence is insufficient'):
+                            experiment.initialize(frame)
                     else:
                         experiment.initialize(frame)
                         with self.assertRaises(KeyboardInterrupt):
                             experiment.loop()
+                if not mask_error:
+                    report = json.loads((Path(directory)/'keypoint_diagnostics.json').read_text())
+                    self.assertEqual(report['counts'], dict(raw_candidates=0 if no_points else 2,
+                                                           merged_candidates=0 if no_points else 1))
+                    for key in ('frame_id', 'captured_at', 'frame_sha256'):
+                        self.assertEqual(report[key], segmented[0][key])
+                    self.assertEqual(report['task_mask_selection_tested'], not check)
+                    for filename in report['files'].values():
+                        np.testing.assert_array_equal(np.asarray(Image.open(Path(directory)/filename)),
+                                                      frame['arrays']['rgb'])
+                    events = [json.loads(line) for line in (Path(directory)/'events.jsonl').read_text().splitlines()]
+                    diagnostic_events = [e for e in events if e['event'] == 'keypoint_proposal_diagnostics']
+                    self.assertEqual(len(diagnostic_events), 1)  # No repeat on grasp-empty retry.
+                    self.assertEqual(diagnostic_events[0]['counts'], report['counts'])
+                if semantic_error or no_points:
+                    self.assertEqual(stages, ['segment', 'propose'] if check else
+                                     ['segment', 'mask_selection', 'propose'] + (['semantic'] if semantic_error else []))
+                    self.assertEqual(semantic_calls, [1] if semantic_error else [])
+                    self.assertEqual(detections, [])
+                    self.assertEqual(experiment.robot.commands, [])
+                    self.assertEqual(experiment.robot.actions, [])
+                    return
                 if check or mask_error:
                     self.assertEqual(semantic_calls, [])
                     self.assertEqual(mask_calls, ['抓取杯子'] if mask_error else [])
@@ -209,6 +251,7 @@ class EndToEndTests(unittest.TestCase):
                     self.assertEqual(experiment.robot.actions, [])
                     if mask_error:
                         self.assertEqual(detections, [])
+                        self.assertFalse((Path(directory)/'keypoint_diagnostics.json').exists())
                     return
                 self.assertEqual(len(semantic_calls), 1)
                 self.assertEqual(mask_calls, ['抓取杯子'])
@@ -239,6 +282,15 @@ class EndToEndTests(unittest.TestCase):
 
     def test_mask_selection_failure_stops_before_points_semantics_or_commands(self):
         self.exercise(True, mask_error=True)
+
+    def test_semantic_failure_retains_all_proposal_diagnostics_before_commands(self):
+        self.exercise(True, semantic_error=True)
+
+    def test_empty_proposal_is_logged_then_stops_before_semantics(self):
+        self.exercise(True, no_points=True)
+
+    def test_check_empty_proposal_is_logged_without_api_or_commands(self):
+        self.exercise(False, check=True, no_points=True)
 
 
 if __name__ == '__main__':

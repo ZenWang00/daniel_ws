@@ -132,14 +132,34 @@ def _cosine_map(grid, references, shape):
     return dots / norm_sq.clamp_min_(1e-12).sqrt_()
 
 
-def _propose_points(grid, xyz, masks, config):
+def _propose_points(grid, xyz, masks, config, diagnostics=None):
+    """Original per-mask DINO clustering and global 3D MeanShift selection.
+
+    Diagnostics observe each stage without changing candidate ordering or IDs.
+    When requested, an empty result is returned for the caller to save before
+    aborting initialization; callers without diagnostics retain the old error.
+    """
     count = config["num_candidates_per_mask"]
-    workspace = (np.isfinite(xyz).all(-1) & (xyz >= config["bounds_min"]).all(-1)
+    valid_depth = np.isfinite(xyz).all(-1)
+    workspace = (valid_depth & (xyz >= config["bounds_min"]).all(-1)
                  & (xyz <= config["bounds_max"]).all(-1))
     proposals = []
+    per_mask = []
     for mask_id, mask in masks.items():
         pixels = np.argwhere(workspace & mask)
+        valid = valid_depth & mask
+        record = dict(mask_id=int(mask_id), mask_pixels=int(mask.sum()),
+                      valid_depth_pixels=int(valid.sum()), workspace_pixels=len(pixels),
+                      workspace_rejected_pixels=int(valid.sum()) - len(pixels),
+                      below_bounds={axis: int((valid & (xyz[..., i] < config["bounds_min"][i])).sum())
+                                    for i, axis in enumerate("xyz")},
+                      above_bounds={axis: int((valid & (xyz[..., i] > config["bounds_max"][i])).sum())
+                                    for i, axis in enumerate("xyz")},
+                      raw_candidates=0, merged_source_candidates=0)
+        per_mask.append(record)
         if not len(pixels) or mask.mean() > config["max_mask_ratio"]:
+            record["skip_reason"] = ("no_workspace_pixels" if not len(pixels)
+                                     else "mask_ratio_exceeded")
             continue
         if len(pixels) > count:
             features = _sample(grid, pixels, mask.shape).cpu().numpy()
@@ -151,29 +171,62 @@ def _propose_points(grid, xyz, masks, config):
                 if len(members):
                     selected.append(members[np.linalg.norm(reduced[members] - center, axis=1).argmin()])
             pixels = pixels[selected]
+        record["raw_candidates"] = len(pixels)
         for row, col in pixels:
             proposals.append(dict(pixel_rc=[int(row), int(col)], world=xyz[row, col].tolist(),
                                   mask_id=mask_id))
+    if diagnostics is not None:
+        diagnostics.update(
+            schema_version=1, effective_config=dict(config),
+            coordinate_frame="franka_base", pixel_convention="row_col_in_full_rgb",
+            workspace_count_note="Axis rejection counts overlap; valid depth means finite base XYZ.",
+            merge_method="global_3d_mean_shift_nearest_original_proposal",
+            bandwidth_note="min_dist_bt_keypoints is MeanShift bandwidth, not a pairwise distance guarantee.",
+            counts=dict(selected_masks=len(masks), raw_candidates=len(proposals),
+                        merged_candidates=0, merge_centers=0,
+                        unique_raw_pixels=len({tuple(p["pixel_rc"]) for p in proposals})),
+            per_mask=per_mask,
+            raw_candidates=[dict(p, raw_id=i) for i, p in enumerate(proposals)],
+            final_candidates=[], merge_centers=[])
     if not proposals:
+        if diagnostics is not None:
+            diagnostics["empty_reason"] = "SAM proposals contain no valid workspace keypoints"
+            return []
         raise ValueError("SAM proposals contain no valid workspace keypoints")
     positions = np.array([p["world"] for p in proposals])
-    centers = MeanShift(bandwidth=config["min_dist_bt_keypoints"], n_jobs=1).fit(positions).cluster_centers_
-    indices = {int(np.linalg.norm(positions - center, axis=1).argmin()) for center in centers}
-    selected = sorted((proposals[i] for i in indices), key=lambda p: p["pixel_rc"][::-1])
-    for i, proposal in enumerate(selected):
-        proposal["id"] = i
+    merged = MeanShift(bandwidth=config["min_dist_bt_keypoints"], n_jobs=1).fit(positions)
+    centers = merged.cluster_centers_
+    center_sources = [int(np.linalg.norm(positions - center, axis=1).argmin()) for center in centers]
+    indices = set(center_sources)
+    ordered = sorted(indices, key=lambda i: proposals[i]["pixel_rc"][::-1])
+    selected = [dict(proposals[source], id=i) for i, source in enumerate(ordered)]
+    if diagnostics is not None:
+        source_to_id = {source: i for i, source in enumerate(ordered)}
+        diagnostics["counts"].update(merged_candidates=len(selected), merge_centers=len(centers))
+        diagnostics["final_candidates"] = [dict(p, source_raw_id=source)
+                                            for p, source in zip(selected, ordered)]
+        diagnostics["merge_centers"] = [dict(cluster_id=i, world=center.tolist(),
+                                              source_raw_id=source, final_id=source_to_id[source])
+                                         for i, (center, source) in enumerate(zip(centers, center_sources))]
+        for raw, cluster_id in zip(diagnostics["raw_candidates"], merged.labels_):
+            raw["merge_cluster_id"] = int(cluster_id)
+        for record in per_mask:
+            record["merged_source_candidates"] = sum(p["mask_id"] == record["mask_id"] for p in selected)
     return selected
 
 
-def _annotate(rgb, points, masks):
+def _annotate(rgb, points, masks, label_field="id", label_prefix="", title=None):
     """Keypoints on the main image and individually labelled SAM masks on crops."""
     main = Image.fromarray(rgb)
     draw = ImageDraw.Draw(main)
     for point in points:
         y, x = point["pixel_rc"]
-        label = str(point["id"])
+        label = label_prefix + str(point[label_field])
         draw.ellipse((x-2, y-2, x+2, y+2), fill="red")
         draw.text((x+3, y-6), label, fill="white", stroke_width=2, stroke_fill="black")
+    if title:
+        draw.rectangle((0, 0, main.width, 17), fill="black")
+        draw.text((3, 2), title, fill="white")
     tile = 128
     cols = max(1, main.width // tile)
     out = Image.new("RGB", (main.width, main.height + tile * math.ceil(len(masks) / cols)), "#222222")
@@ -196,7 +249,7 @@ def _annotate(rgb, points, masks):
             if mask[r, c]:
                 px, py = (c - x0) * scale, (r - y0) * scale
                 detail.ellipse((px-2, py-2, px+2, py+2), fill="red")
-                detail.text((px+3, py-6), str(point["id"]), fill="white",
+                detail.text((px+3, py-6), label_prefix + str(point[label_field]), fill="white",
                             stroke_width=1, stroke_fill="black")
         x, y = idx % cols * tile, main.height + idx // cols * tile
         out.paste(preview, (x, y+18))
@@ -277,7 +330,13 @@ class VisionModels:
         rgb = np.asarray(main["rgb"])
         self.dino = _load_dino(self.device)
         self.first_grid = _patch_grid(self.dino, main, self.device)
-        self.candidates = _propose_points(self.first_grid, world_points(main), self.masks, self.config)
+        diagnostics = {}
+        self.candidates = _propose_points(self.first_grid, world_points(main), self.masks,
+                                          self.config, diagnostics)
+        diagnostics["execution_device"] = str(self.device)
+        raw_numbered = _annotate(rgb, diagnostics["raw_candidates"], self.masks,
+                                 label_field="raw_id", label_prefix="R",
+                                 title="Before MeanShift: R = raw candidate ID (not tracking ID)")
         if not self.visual_tracking:
             self.dino = None
             del self.first_grid
@@ -286,10 +345,13 @@ class VisionModels:
         members = {i: [p["id"] for p in self.candidates if mask[tuple(p["pixel_rc"])]]
                    for i, mask in self.masks.items() if mask.mean() <= self.config["max_mask_ratio"]}
         members = {i: ids for i, ids in members.items() if ids}
-        if not members:
+        if self.candidates and not members:
             raise ValueError("No SAM object mask covers a valid workspace keypoint")
+        for record in diagnostics["per_mask"]:
+            record["merged_member_candidates"] = len(members.get(record["mask_id"], []))
         self.masks = {i: self.masks[i] for i in members}
         return dict(numbered_rgb=_annotate(rgb, self.candidates, self.masks),
+                    raw_numbered_rgb=raw_numbered, keypoint_diagnostics=diagnostics,
                     candidates=self.candidates, mask_members=members)
 
     @torch.inference_mode()

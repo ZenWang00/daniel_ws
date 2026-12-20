@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cups.vision_worker import VisionWorker, frame_from_request
+from cups.vision_worker import DEFAULT_CONFIG, KEYPOINT_CONFIG_SOURCE, VisionWorker, frame_from_request
 
 
 def frame(frame_id=1):
@@ -18,6 +18,7 @@ class Models:
     def __init__(self, config):
         self.ids = []
         self.calls = []
+        self.config = config
 
     def segment(self, frame):
         self.calls.append(("segment", frame))
@@ -28,7 +29,11 @@ class Models:
     def propose(self, frame, selected_mask_ids):
         self.calls.append(("propose", frame, selected_mask_ids))
         return dict(candidates=[dict(id=5, world=[0, 0, .5], pixel_rc=[14, 14])],
-                    mask_members={i: [5] for i in selected_mask_ids}, numbered_rgb=frame["views"][0]["rgb"])
+                    mask_members={i: [5] for i in selected_mask_ids}, numbered_rgb=frame["views"][0]["rgb"],
+                    raw_numbered_rgb=frame["views"][0]["rgb"],
+                    keypoint_diagnostics=dict(schema_version=1, effective_config=self.config,
+                                              counts=dict(raw_candidates=3, merged_candidates=1),
+                                              per_mask=[], raw_candidates=[], final_candidates=[]))
 
     def initialize(self, frame, masks, ids):
         self.ids = ids
@@ -40,6 +45,14 @@ class Models:
 
 
 class VisionTests(unittest.TestCase):
+    def test_defaults_use_original_cup_task_overrides(self):
+        # Original cup_pair_scene -> task_config(base, "cup_tray") overrides
+        # the generic 5 / .06 YAML values at the recorded migration baseline.
+        self.assertEqual(DEFAULT_CONFIG["num_candidates_per_mask"], 8)
+        self.assertEqual(DEFAULT_CONFIG["min_dist_bt_keypoints"], .025)
+        self.assertIn("7f1d398", KEYPOINT_CONFIG_SOURCE)
+        self.assertIn("cup_tray", KEYPOINT_CONFIG_SOURCE)
+
     def segment(self, worker):
         metadata, _ = worker("segment", *frame())
         return {key: metadata[key] for key in ("frame_id", "captured_at", "frame_sha256")}
@@ -111,6 +124,14 @@ class VisionTests(unittest.TestCase):
         self.assertIs(worker.models.calls[0][1], worker.models.calls[1][1])
         self.assertEqual(float(worker.models.calls[1][1]["views"][0]["depth"][0, 0]), .5)
         self.assertEqual(worker.models.calls[1][2], [7, 2])
+        diagnostics = proposed["keypoint_diagnostics"]
+        self.assertEqual(diagnostics["frame_id"], metadata["frame_id"])
+        self.assertEqual(diagnostics["captured_at"], metadata["captured_at"])
+        self.assertEqual(diagnostics["frame_sha256"], metadata["frame_sha256"])
+        self.assertEqual(diagnostics["selected_mask_ids"], [7, 2])
+        self.assertEqual(diagnostics["counts"], dict(raw_candidates=3, merged_candidates=1))
+        self.assertEqual(diagnostics["effective_config"], DEFAULT_CONFIG)
+        self.assertIn("raw_numbered_rgb", proposed_images)
 
     def test_proposal_requires_segmentation_and_initialization_requires_proposal(self):
         worker = VisionWorker(Models)
@@ -169,6 +190,27 @@ class VisionTests(unittest.TestCase):
         payload = self.segment(worker)
         with self.assertRaisesRegex(ValueError, "only selected masks"):
             worker("propose", dict(payload, selected_mask_ids=[2]), {})
+
+    def test_empty_proposals_return_diagnostics_before_runtime_aborts(self):
+        class EmptyModels(Models):
+            def propose(self, frame, selected_mask_ids):
+                result = super().propose(frame, selected_mask_ids)
+                result.update(candidates=[], mask_members={})
+                result["keypoint_diagnostics"].update(
+                    counts=dict(raw_candidates=0, merged_candidates=0),
+                    empty_reason="SAM proposals contain no valid workspace keypoints")
+                return result
+
+        worker = VisionWorker(EmptyModels)
+        metadata, images = self.propose(worker)
+        self.assertEqual(metadata["candidates"], [])
+        self.assertEqual(metadata["mask_members"], {})
+        self.assertEqual(metadata["keypoint_diagnostics"]["counts"]["raw_candidates"], 0)
+        self.assertIn("raw_numbered_rgb", images)
+        # An empty observation cannot initialize a tracker even if a caller
+        # ignores the runtime's explicit failure after saving the diagnostics.
+        with self.assertRaisesRegex(ValueError, "distinct mask and original ID"):
+            worker("initialize", dict(frame_id=1, ids=[5], mask_ids=[2]), {})
 
 
 if __name__ == "__main__":
