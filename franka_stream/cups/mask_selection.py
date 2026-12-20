@@ -12,9 +12,9 @@ import urllib.request
 from .semantic import _png
 
 
-DEFAULT_MODEL = "gpt-6-luna"
-API_TIMEOUT_SECONDS = 30
-MAX_COMPLETION_TOKENS = 2048
+DEFAULT_MODEL = "gpt-6-astra"
+API_TIMEOUT_SECONDS = 90
+MAX_COMPLETION_TOKENS = 4096
 INSTRUCTION = """Select the existing SAM masks that could provide useful keypoints
 for the operator's task. Use the original RGB image and the individually numbered
 mask previews together. The task, not a fixed object category, determines relevance.
@@ -124,7 +124,10 @@ def select_task_masks(task, segment_payload, segment_arrays, run_dir, config):
     settings = dict(model=model, max_completion_tokens=MAX_COMPLETION_TOKENS,
                     response_format=dict(type="json_schema", json_schema=dict(
                         name="task_mask_selection", strict=True, schema=_schema())))
-    if model.startswith(("gpt-5", "gpt-6")):
+    if model.startswith("gpt-6-astra"):
+        # Astra does not support 'none'; retain the existing Luna override below.
+        settings["reasoning_effort"] = "low"
+    elif model.startswith(("gpt-5", "gpt-6")):
         settings["reasoning_effort"] = "none"
     context = dict(task=task, instruction=INSTRUCTION, frame_id=frame_id,
                    captured_at=captured_at, frame_sha256=frame_sha256,
@@ -168,10 +171,10 @@ def select_task_masks(task, segment_payload, segment_arrays, run_dir, config):
         except urllib.error.HTTPError as exc:
             raise RuntimeError(f"Task mask selection API returned HTTP {exc.code}") from None
         except TimeoutError:
-            raise TimeoutError("Task mask selection API timed out after 30 seconds") from None
+            raise TimeoutError(f"Task mask selection API timed out after {API_TIMEOUT_SECONDS} seconds") from None
         except urllib.error.URLError as exc:
             if isinstance(exc.reason, TimeoutError):
-                raise TimeoutError("Task mask selection API timed out after 30 seconds") from None
+                raise TimeoutError(f"Task mask selection API timed out after {API_TIMEOUT_SECONDS} seconds") from None
             raise RuntimeError("Could not connect to task mask selection API") from None
         except (ValueError, UnicodeError):
             raise ValueError("Task mask selection API returned invalid JSON") from None

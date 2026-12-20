@@ -33,7 +33,7 @@ def selection(ids=(1, 7)):
 
 
 def envelope(value=None, **extra_message):
-    return dict(model="gpt-6-luna", choices=[dict(finish_reason="stop", message=dict(
+    return dict(model="gpt-6-astra", choices=[dict(finish_reason="stop", message=dict(
         content=json.dumps(selection() if value is None else value), **extra_message))])
 
 
@@ -55,15 +55,15 @@ class MaskSelectionTests(unittest.TestCase):
                                  arrays if arrays is not None else images(), self.root,
                                  {"OPENAI_API_KEY": "private-test-key"} if config is None else config)
 
-    def test_request_has_both_images_fast_model_and_strict_schema(self):
+    def test_request_has_both_images_astra_low_reasoning_and_strict_schema(self):
         with patch("urllib.request.urlopen", return_value=response(envelope())) as api:
             self.assertEqual(self.call(), [1, 7])
         request = api.call_args.args[0]
-        self.assertEqual(api.call_args.kwargs["timeout"], 30)
+        self.assertEqual(api.call_args.kwargs["timeout"], 90)
         body = json.loads(request.data)
-        self.assertEqual(body["model"], "gpt-6-luna")
-        self.assertEqual(body["reasoning_effort"], "none")
-        self.assertEqual(body["max_completion_tokens"], 2048)
+        self.assertEqual(body["model"], "gpt-6-astra")
+        self.assertEqual(body["reasoning_effort"], "low")
+        self.assertEqual(body["max_completion_tokens"], 4096)
         self.assertTrue(body["response_format"]["json_schema"]["strict"])
         content = body["messages"][0]["content"]
         self.assertEqual([entry["type"] for entry in content], ["text", "image_url", "image_url"])
@@ -75,7 +75,8 @@ class MaskSelectionTests(unittest.TestCase):
         saved = json.loads((self.root / "mask_selection.json").read_text())
         self.assertEqual(saved["mask_ids"], [1, 7])
         self.assertEqual(saved["frame_id"], 30)
-        self.assertEqual(saved["requested_model"], "gpt-6-luna")
+        self.assertEqual(saved["requested_model"], "gpt-6-astra")
+        self.assertEqual(saved["model"], "gpt-6-astra")
         self.assertGreaterEqual(saved["duration_s"], 0)
         self.assertNotIn("private-test-key", "".join(p.read_text() for p in self.root.glob("*.json")))
 
@@ -156,7 +157,20 @@ class MaskSelectionTests(unittest.TestCase):
         self.assertEqual(req.full_url, "https://configured.example/v1/chat/completions")
         self.assertEqual(req.get_header("Authorization"), "Bearer environment-key")
         self.assertEqual(json.loads(req.data)["model"], "gpt-6-luna")
+        self.assertEqual(json.loads(req.data)["reasoning_effort"], "none")
         self.assertNotIn("environment-key", (self.root / "mask_selection.json").read_text())
+
+    def test_astra_snapshot_override_uses_supported_reasoning_and_records_actual_model(self):
+        actual = envelope()
+        actual["model"] = "gpt-6-astra-test-snapshot"
+        with patch("urllib.request.urlopen", return_value=response(actual)) as api:
+            self.call(config={"MASK_SELECTION_MODEL": "gpt-6-astra-test-snapshot",
+                              "OPENAI_API_KEY": "private-test-key"})
+        body = json.loads(api.call_args.args[0].data)
+        self.assertEqual(body["reasoning_effort"], "low")
+        saved = json.loads((self.root / "mask_selection.json").read_text())
+        self.assertEqual(saved["requested_model"], "gpt-6-astra-test-snapshot")
+        self.assertEqual(saved["model"], "gpt-6-astra-test-snapshot")
 
     def test_invalid_selection_is_diagnosed_and_not_cached(self):
         invalid = envelope(selection([999]))
@@ -197,6 +211,8 @@ class MaskSelectionTests(unittest.TestCase):
                 with self.assertRaises((RuntimeError, TimeoutError)) as caught:
                     self.call()
                 self.assertNotIn("private-test-key", str(caught.exception))
+                if isinstance(caught.exception, TimeoutError):
+                    self.assertIn("90 seconds", str(caught.exception))
                 self.assertFalse((self.root / "mask_selection.json").exists())
                 self.assertNotIn("private-test-key", (self.root / "mask_selection_error.json").read_text())
 

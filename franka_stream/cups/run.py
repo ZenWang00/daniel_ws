@@ -16,7 +16,11 @@ from .camera import D405
 from .display import render, input_mapping
 from .input import CupPad, InputGate
 from .ipc import WorkerClient, atomic_json
+from .grasp_selection import NoFeasibleGraspError
 from .semantic import TASK
+
+
+GRASP_RETRY_DELAY_SECONDS = 1.
 
 
 def load_api_config(path=None):
@@ -75,6 +79,10 @@ class Experiment:
         self.events = (self.directory/'events.jsonl').open('a', buffering=1)
         self.attempt = 0
         self.detection_count = 0
+        self.grasp_retry_count = 0
+        self.grasp_retry_frame = None
+        self.grasp_retry_after = self.grasp_retry_due = 0.
+        self.grasp_retry_message = None
         self.mapping = None
         self.last_logged = None
         self.bounds_min = np.asarray(args.bounds_min, dtype=float)
@@ -322,11 +330,82 @@ class Experiment:
         else:
             self.controller.complete_retry(grasps, sample['frame']['captured_at'])
         self.grasps = grasps
+        self.grasp_retry_frame = None
+        self.grasp_retry_after = self.grasp_retry_due = 0.
+        self.grasp_retry_message = None
         self.attempt += 1
         atomic_json(self.directory/f'attempt-{self.attempt}.json', dict(frame_id=sample['frame']['frame_id'],
                     captured_at=sample['frame']['captured_at'], ids=self.ids, weights=self.weights, grasps=grasps))
         self.status = 'Ready: release LB, then LB + stick; A within 5 cm of selected grasp'
         self.log('candidates_ready', attempt=self.attempt, frame_id=sample['frame']['frame_id'])
+
+    def schedule_grasp_retry(self, sample, error, stage):
+        """Only a missing feasible set is recoverable; infrastructure errors propagate."""
+        self.grasp_retry_count += 1
+        self.grasp_retry_frame = frame_payload(sample['frame'])
+        self.grasp_retry_after = time.monotonic()
+        self.grasp_retry_due = self.grasp_retry_after + GRASP_RETRY_DELAY_SECONDS
+        self.grasp_retry_message = (f'No feasible grasp (failure {self.grasp_retry_count}): {error}; '
+                                    'retrying with fresh tracked RGB-D; Q/Esc to stop')
+        self.status = self.grasp_retry_message
+        print(self.status, flush=True)
+        self.log('grasp_retry_scheduled', failure=self.grasp_retry_count, stage=stage,
+                 reason=str(error), **self.grasp_retry_frame,
+                 retry_after=self.grasp_retry_after, delay_seconds=GRASP_RETRY_DELAY_SECONDS,
+                 diagnostic_directory=(f'grasp-diagnostics/attempt-{self.detection_count:04d}'
+                                       if stage == 'selection' else None))
+
+    def grasp_retry_ready(self, sample):
+        frame = sample['frame']
+        failed = self.grasp_retry_frame
+        return (usable_observation(sample) and time.monotonic() >= self.grasp_retry_due
+                and (failed is None or (frame['frame_id'] > failed['frame_id']
+                     and frame['captured_at'] > max(failed['captured_at'], self.grasp_retry_after))))
+
+    def next_grasp_observation(self):
+        """Initial planning only: keep preview/input alive while tracking fresh frames.
+
+        The live retry path uses loop() instead, so robot hold targets never wait
+        for tracking, GraspNet, IK, or this retry delay.
+        """
+        while True:
+            previous = self.sample['frame']
+
+            def next_frame():
+                frame = self.camera.latest()
+                now = time.monotonic()
+                if frame is None or now-frame['captured_at'] > 1.:
+                    raise RuntimeError('D405 stream is stale during grasp preparation')
+                if self.robot.snapshot()['age'] > .2:
+                    raise RuntimeError('Measured Franka state is stale during grasp preparation')
+                if (now >= self.grasp_retry_due and frame['frame_id'] > previous['frame_id']
+                        and frame['captured_at'] > max(previous['captured_at'], self.grasp_retry_after)):
+                    return frame
+                return None
+
+            frame = self.wait(next_frame, self.grasp_retry_message or 'Waiting for valid tracked RGB-D')
+            tracked = self.exchange(self.vision, 'track', frame_payload(frame), frame['arrays'],
+                                    'Tracking original cups for grasp generation')
+            self.sample = observation(frame, tracked, self.ids)
+            if self.grasp_retry_ready(self.sample):
+                return self.sample
+
+    def plan_initial_grasps(self):
+        while True:
+            if not self.grasp_retry_ready(self.sample):
+                self.next_grasp_observation()
+            stage = 'cloud'
+            try:
+                self.begin_detection(self.sample)
+                stage = 'selection'
+                detected = self.wait(self.grasp.poll, self.status)
+                grasps = self.future(self.prepare_detected, self.sample, detected,
+                                     status='Checking FR3 endpoint IK')
+            except NoFeasibleGraspError as error:
+                self.schedule_grasp_retry(self.sample, error, stage)
+            else:
+                self.install_grasps(self.sample, grasps)
+                return
 
     def initialize(self, frame):
         from .semantic import select_cups
@@ -340,7 +419,7 @@ class Experiment:
                  mask_count=len(segmented['payload']['masks']), duration_seconds=time.monotonic()-start)
         start = time.monotonic()
         mask_ids = self.future(select_task_masks, TASK, segmented['payload'], segmented['arrays'],
-                               self.directory, api_config, status='Selecting task-relevant masks with the small model')
+                               self.directory, api_config, status='Selecting task-relevant masks')
         self.log('task_masks_selected', task=TASK, frame_id=frame['frame_id'], mask_ids=mask_ids,
                  duration_seconds=time.monotonic()-start)
         print(f"Task mask selection: retained {len(mask_ids)}/{len(segmented['payload']['masks'])} masks; "
@@ -362,11 +441,7 @@ class Experiment:
                                     frame_payload(frame, ids=self.ids, mask_ids=[s['mask_id'] for s in selected]),
                                     status='Initializing persistent cup identities')
         self.sample = observation(frame, initialized, self.ids)
-        self.begin_detection(self.sample)
-        detected = self.wait(self.grasp.poll, self.status)
-        self.validate_detection(self.sample['frame'], detected)
-        grasps = self.future(self.prepare_detected, self.sample, detected, status='Checking FR3 endpoint IK')
-        self.install_grasps(self.sample, grasps)
+        self.plan_initial_grasps()
 
     def propose(self, segmented, mask_ids, status):
         """Reuse the worker's frozen SAM snapshot, never a newer preview frame."""
@@ -458,18 +533,31 @@ class Experiment:
                 self.validate_detection(detection_sample['frame'], detected)
                 selection_future = self.pool.submit(self.prepare_detected, detection_sample, detected)
             if selection_future is not None and selection_future.done():
-                self.install_grasps(detection_sample, selection_future.result())
+                try:
+                    grasps = selection_future.result()
+                except NoFeasibleGraspError as error:
+                    self.schedule_grasp_retry(detection_sample, error, 'selection')
+                else:
+                    self.install_grasps(detection_sample, grasps)
                 detection_sample = selection_future = None
             if (self.controller.phase == 'waiting_for_vision' and detection_sample is None
                     and self.sample['frame']['captured_at'] > self.controller.retry_after
-                    and usable_observation(self.sample) and not self.vision.busy):
+                    and self.grasp_retry_ready(self.sample) and not self.vision.busy):
                 detection_sample = self.sample
-                self.begin_detection(detection_sample)
+                try:
+                    self.begin_detection(detection_sample)
+                except NoFeasibleGraspError as error:
+                    self.schedule_grasp_retry(detection_sample, error, 'cloud')
+                    detection_sample = None
             # Grasp generation and continuous tracking share a GPU but never overlap.
             if (detection_sample is None and not self.vision.busy
                     and frame['frame_id'] > self.sample['frame']['frame_id']):
                 pending_frame = frame
                 self.vision.submit('track', frame_payload(frame), frame['arrays'])
+            if self.controller.phase == 'waiting_for_vision':
+                self.status = ('Checking FR3 endpoint IK' if selection_future is not None else
+                               'Generating fixed grasps for this attempt' if detection_sample is not None else
+                               self.grasp_retry_message or 'Waiting for valid tracked RGB-D')
             self.show(frame, state)
             self.camera.latest()  # Surface capture-thread errors even if rendering is disabled.
             time.sleep(max(0., period-(time.monotonic()-started)))

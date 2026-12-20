@@ -11,12 +11,15 @@ from unittest.mock import patch
 import numpy as np
 
 from cups.ipc import serve, atomic_json, _save_arrays
+from cups.grasp_selection import NoFeasibleGraspError, build_cloud
 from cups.run import Experiment
 from cups.vision_worker import frame_digest, frame_from_request
 
 
 class EndToEndTests(unittest.TestCase):
-    def exercise(self, live, *, check=False, mask_error=False, semantic_error=False, no_points=False):
+    def exercise(self, live, *, check=False, mask_error=False, semantic_error=False, no_points=False,
+                 initial_failures=0, retry_failures=0, cloud_failures=0, invalid_tracks=0,
+                 empty_detection=False):
         with tempfile.TemporaryDirectory() as directory:
             args = argparse.Namespace(session=directory, calibration='unused', device='unused',
                 api_config=None, live=live, check=check, headless=True,
@@ -33,6 +36,11 @@ class EndToEndTests(unittest.TestCase):
             stages = []
             segmented = []
             detections = []
+            failed_detections = []
+            tracked_frames = []
+            cloud_rejections = []
+            remaining_failures = [initial_failures, retry_failures]
+            retry_heartbeats = []
             camera_counter = [0]
             selected_frame = []
             preview_frames = []
@@ -145,6 +153,11 @@ class EndToEndTests(unittest.TestCase):
                             numbered_rgb=selected_frame[0]['arrays']['rgb'], rgb=selected_frame[0]['arrays']['rgb'])
                 if op == 'initialize':
                     stages.append(op)
+                if op == 'track':
+                    tracked_frames.append(payload['frame_id'])
+                    if len(tracked_frames) <= invalid_tracks:
+                        return dict(frame_id=payload['frame_id'], captured_at=payload['captured_at'], ids=[7]), dict(
+                            points=np.full((1, 3), np.nan), masks=np.zeros((1, 32, 32), dtype=bool))
                 return dict(frame_id=payload['frame_id'], captured_at=payload['captured_at'], ids=[7]), dict(
                     points=goal[None, :3], masks=np.ones((1, 32, 32), dtype=bool))
 
@@ -156,11 +169,40 @@ class EndToEndTests(unittest.TestCase):
                 destination.mkdir(parents=True, exist_ok=False)
                 _save_arrays(destination/'input.npz', arrays)
                 atomic_json(destination/'input.json', payload)
-                rows = np.ones((1, 17))
+                self.assertTrue(np.isfinite(arrays['points']).all())
+                self.assertTrue(arrays['masks'].any())
+                rows = np.ones((0 if empty_detection else 1, 17))
                 _save_arrays(destination/'inference.npz', dict(final_rows=rows, decoded_rows=rows,
                             post_collision_rows=rows, sampled_cloud=arrays['cloud'][:20]))
-                atomic_json(destination/'inference.json', dict(payload, counts={'final_candidates': 1}))
+                atomic_json(destination/'inference.json', dict(payload, counts={'final_candidates': len(rows)}))
                 return dict(payload, diagnostics=dict(diagnostic_id=payload['diagnostic_id'])), dict(rows=rows)
+
+            def cloud(*args):
+                if len(cloud_rejections) < cloud_failures:
+                    cloud_rejections.append(experiment.sample['frame']['frame_id'])
+                    raise NoFeasibleGraspError('Cup has no unambiguous measured depth in workspace')
+                return build_cloud(*args)
+
+            def prepare(sample, rows, diagnostics=None):
+                self.assertEqual(experiment.ids, [7])
+                self.assertEqual(experiment.names, ['cup_01'])
+                self.assertEqual(experiment.weights, [1.])
+                slot = 0 if experiment.controller is None else 1
+                if slot == 0:
+                    self.assertEqual(experiment.robot.commands, [])
+                    self.assertEqual(experiment.robot.actions, [])
+                elif remaining_failures[slot]:
+                    self.assertEqual(experiment.controller.phase, 'waiting_for_vision')
+                    self.assertEqual(experiment.robot.actions, ['grasp', 'open'])
+                    # IK/diagnostics run off the control loop even across failures.
+                    before = len(experiment.robot.commands)
+                    time.sleep(.08)
+                    retry_heartbeats.append(len(experiment.robot.commands)-before)
+                if remaining_failures[slot]:
+                    remaining_failures[slot] -= 1
+                    failed_detections.append(sample['frame']['frame_id'])
+                    raise NoFeasibleGraspError('No feasible grasp after width/IK checks')
+                return [grasp]
 
             def mask_selection(task, payload, arrays, directory, config):
                 stages.append('mask_selection')
@@ -193,8 +235,10 @@ class EndToEndTests(unittest.TestCase):
                      patch('cups.robot.Robot', Robot), patch('cups.kinematics.Validator', Validator), \
                      patch('cups.mask_selection.select_task_masks', side_effect=mask_selection), \
                      patch('cups.semantic.select_cups', side_effect=semantics), \
+                     patch('cups.run.GRASP_RETRY_DELAY_SECONDS', 0.), \
+                     patch('cups.grasp_selection.build_cloud', side_effect=cloud), \
                      patch.object(experiment, 'show', side_effect=lambda f, state=None: preview_frames.append(f['frame_id'])), \
-                     patch.object(experiment, 'prepare', return_value=[grasp]):
+                     patch.object(experiment, 'prepare', side_effect=prepare):
                     frame = experiment.startup()
                     self.assertIs(frame, selected_frame[0])
                     self.assertGreater(frame['frame_id'], 1)
@@ -218,6 +262,7 @@ class EndToEndTests(unittest.TestCase):
                         self.assertFalse(checks['task_mask_selection']['tested'])
                         self.assertFalse(checks['semantic_selection']['tested'])
                         self.assertFalse(checks['robot_commands_sent'])
+                        self.assertEqual(checks['grasp_rows'], 0 if empty_detection else 1)
                     elif mask_error:
                         with self.assertRaisesRegex(ValueError, 'No relevant masks'):
                             experiment.initialize(frame)
@@ -247,9 +292,13 @@ class EndToEndTests(unittest.TestCase):
                     record = json.loads((destination/'selection.json').read_text())
                     self.assertEqual(record['frame_id'], detection['frame_id'])
                     self.assertEqual(record['frame_sha256'], detection['frame_sha256'])
-                    self.assertEqual(record['status'], 'check_only' if check else 'selected')
+                    failed = detection['frame_id'] in failed_detections
+                    self.assertEqual(record['status'], 'check_only' if check else 'error' if failed else 'selected')
+                    if failed:
+                        self.assertIn('NoFeasibleGraspError', record['error'])
                     self.assertTrue((destination/'grasp_candidates.png').is_file())
-                    self.assertEqual(record['stage_surface_matching']['final_rows']['row_count'], 1)
+                    self.assertEqual(record['stage_surface_matching']['final_rows']['row_count'],
+                                     0 if empty_detection else 1)
                 if semantic_error or no_points:
                     self.assertEqual(stages, ['segment', 'propose'] if check else
                                      ['segment', 'mask_selection', 'propose'] + (['semantic'] if semantic_error else []))
@@ -268,22 +317,52 @@ class EndToEndTests(unittest.TestCase):
                     if mask_error:
                         self.assertEqual(detections, [])
                         self.assertFalse((Path(directory)/'keypoint_diagnostics.json').exists())
+                    else:
+                        self.assertEqual(len(detections), 1)
+                        self.assertEqual(experiment.grasp_retry_count, 0)
                     return
                 self.assertEqual(len(semantic_calls), 1)
                 self.assertEqual(mask_calls, ['抓取杯子'])
                 self.assertEqual(stages, ['segment', 'mask_selection', 'propose', 'semantic', 'initialize'])
                 self.assertTrue(any(i > frame['frame_id'] for i in preview_frames))
+                retries = [e for e in events if e['event'] == 'grasp_retry_scheduled']
+                self.assertEqual(len(retries), initial_failures+retry_failures+cloud_failures)
+                self.assertEqual(experiment.grasp_retry_count, len(retries))
+                self.assertEqual(remaining_failures, [0, 0])
+                self.assertEqual(len(cloud_rejections), cloud_failures)
+                for previous, current in zip(detections, detections[1:]):
+                    self.assertGreater(current['frame_id'], previous['frame_id'])
+                    self.assertGreater(current['captured_at'], previous['captured_at'])
+                for retry in retries:
+                    later = next(d for d in detections if d['frame_id'] > retry['frame_id'])
+                    self.assertGreater(later['captured_at'], retry['retry_after'])
+                    self.assertIn(later['frame_id'], tracked_frames)
+                    if retry['stage'] == 'cloud':
+                        self.assertIsNone(retry['diagnostic_directory'])
+                    else:
+                        self.assertTrue((Path(directory)/retry['diagnostic_directory']/'selection.json').is_file())
+                self.assertTrue(all(d['frame_id'] not in tracked_frames[:invalid_tracks] for d in detections))
+                for attempt in range(1, experiment.attempt+1):
+                    saved = json.loads((Path(directory)/f'attempt-{attempt}.json').read_text())
+                    self.assertEqual(saved['ids'], [7])
+                    self.assertEqual(saved['weights'], [1.])
+                    self.assertNotIn(saved['frame_id'], failed_detections+cloud_rejections)
+                self.assertEqual([d['diagnostic_id'] for d in detections],
+                                 [f'attempt-{i+1:04d}' for i in range(len(detections))])
                 if live:
                     self.assertEqual(experiment.controller.phase, 'held_unverified')
                     self.assertEqual(experiment.robot.actions, ['grasp', 'open', 'grasp'])
-                    self.assertEqual(len(detections), 2)
-                    self.assertEqual([d['diagnostic_id'] for d in detections], ['attempt-0001', 'attempt-0002'])
+                    self.assertEqual(len(detections), 2+initial_failures+retry_failures)
                     self.assertGreater(detections[1]['captured_at'], detections[0]['captured_at'])
                     self.assertEqual(experiment.attempt, 2)
+                    self.assertEqual(len(retry_heartbeats), retry_failures)
+                    self.assertTrue(all(count >= 2 for count in retry_heartbeats))
                 else:
                     self.assertEqual(experiment.robot.commands, [])
                     self.assertEqual(experiment.robot.actions, [])
                     self.assertEqual(experiment.controller.phase, 'approach')
+                    self.assertEqual(experiment.attempt, 1)
+                    self.assertEqual(len(detections), 1+initial_failures)
             finally:
                 experiment.close()
                 for worker in workers: worker.join(timeout=2)
@@ -296,6 +375,18 @@ class EndToEndTests(unittest.TestCase):
 
     def test_check_exercises_all_masks_without_either_vlm_call(self):
         self.exercise(False, check=True)
+
+    def test_initial_grasp_retries_past_three_failures_without_repeating_semantics(self):
+        self.exercise(False, initial_failures=4)
+
+    def test_empty_grasp_replanning_keeps_hold_heartbeat_and_retries_until_success(self):
+        self.exercise(True, initial_failures=2, retry_failures=2)
+
+    def test_cloud_rejection_waits_for_new_valid_tracking_before_inference(self):
+        self.exercise(False, cloud_failures=2, invalid_tracks=2)
+
+    def test_check_with_no_grasp_rows_is_bounded_without_retry_or_commands(self):
+        self.exercise(False, check=True, empty_detection=True)
 
     def test_mask_selection_failure_stops_before_points_semantics_or_commands(self):
         self.exercise(True, mask_error=True)
