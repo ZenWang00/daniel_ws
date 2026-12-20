@@ -50,7 +50,7 @@ class MaskSelectionTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
 
-    def call(self, task="抓取杯子", payload=None, arrays=None, config=None):
+    def call(self, task="抓取一个黑色圆柱体", payload=None, arrays=None, config=None):
         return select_task_masks(task, payload if payload is not None else segment(),
                                  arrays if arrays is not None else images(), self.root,
                                  {"OPENAI_API_KEY": "private-test-key"} if config is None else config)
@@ -68,7 +68,7 @@ class MaskSelectionTests(unittest.TestCase):
         content = body["messages"][0]["content"]
         self.assertEqual([entry["type"] for entry in content], ["text", "image_url", "image_url"])
         context = json.loads(content[0]["text"])
-        self.assertEqual(context["task"], "抓取杯子")
+        self.assertEqual(context["task"], "抓取一个黑色圆柱体")
         self.assertEqual(context["frame_sha256"], "a" * 64)
         self.assertEqual(context["masks"], segment()["masks"])
         self.assertTrue((self.root / "numbered_masks.png").is_file())
@@ -79,6 +79,13 @@ class MaskSelectionTests(unittest.TestCase):
         self.assertEqual(saved["model"], "gpt-6-astra")
         self.assertGreaterEqual(saved["duration_s"], 0)
         self.assertNotIn("private-test-key", "".join(p.read_text() for p in self.root.glob("*.json")))
+
+    def test_generic_cup_task_remains_supported_by_mask_selection_only(self):
+        with patch("urllib.request.urlopen", return_value=response(envelope())) as api:
+            self.assertEqual(self.call(task="抓取杯子"), [1, 7])
+        context = json.loads(json.loads(api.call_args.args[0].data)["messages"][0]["content"][0]["text"])
+        self.assertEqual(context["task"], "抓取杯子")
+        self.assertNotIn("black cylinder", context["instruction"].lower())
 
     def test_generic_task_accepts_tool_and_container_masks_without_category_rule(self):
         task = "抓住桌上的笔，将笔插进一个杯子里"

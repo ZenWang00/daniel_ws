@@ -1,4 +1,4 @@
-"""D405 cup experiment. Preview is default; --live enables direct stick/A execution."""
+"""D405 grasp experiment. Preview is default; --live enables direct stick/A execution."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -129,7 +129,7 @@ class Experiment:
                        live=self.args.live, enabled=bool(state and state['enabled']), status=self.status,
                        tracking_age=None if self.sample is None else time.monotonic()-self.sample['frame']['captured_at'],
                        mapping=self.mapping)
-        cv2.imshow('Daniel | Franka cups | D405', image)
+        cv2.imshow('Daniel | Franka black cylinder | D405', image)
         if cv2.waitKey(1) & 0xff in (ord('q'), 27):
             raise KeyboardInterrupt
 
@@ -334,7 +334,7 @@ class Experiment:
         from .grasp_selection import build_cloud
         from .grasp_diagnostics import rgbd_digest
         if not usable_observation(sample):
-            raise ValueError('Every original cup needs a valid point and mask/depth before grasp generation')
+            raise ValueError('Every original object needs a valid point and mask/depth before grasp generation')
         cloud, context = build_cloud(sample['frame']['arrays'], sample['masks'], self.bounds_min, self.bounds_max)
         self.detection_count += 1
         diagnostic_id = f"{'check' if self.args.check else 'attempt'}-{self.detection_count:04d}"
@@ -370,7 +370,7 @@ class Experiment:
         self.status = 'Ready: center stick once, then move directly; A within 5 cm of selected grasp; LB unused'
         frame_id = sample['frame']['frame_id']
         self.announce(f'READY: feasible grasp set installed; attempt={self.attempt}; '
-                      f'grasp_generation={self.detection_count}; frame={frame_id}; cups={len(grasps)}. '
+                      f'grasp_generation={self.detection_count}; frame={frame_id}; objects={len(grasps)}. '
                       'Center stick once; A confirms capture.',
                       event='candidates_ready', attempt=self.attempt,
                       grasp_generation=self.detection_count, frame_id=frame_id)
@@ -421,7 +421,7 @@ class Experiment:
 
             frame = self.wait(next_frame, self.grasp_retry_message or 'Waiting for valid tracked RGB-D')
             tracked = self.exchange(self.vision, 'track', frame_payload(frame), frame['arrays'],
-                                    'Tracking original cups for grasp generation')
+                                    'Tracking original objects for grasp generation')
             self.sample = observation(frame, tracked, self.ids)
             if self.grasp_retry_ready(self.sample):
                 return self.sample
@@ -466,7 +466,7 @@ class Experiment:
                  candidate_count=len(proposal['payload']['candidates']), duration_seconds=time.monotonic()-start)
         start = time.monotonic()
         selected = self.future(select_cups, proposal['payload'], proposal['arrays'], self.directory,
-                               api_config, status='Selecting cup keypoints and semantic priors')
+                               api_config, status='Selecting black cylinder keypoint and semantic prior')
         self.log('semantics_ready', frame_id=frame['frame_id'], selected_count=len(selected),
                  selected_keypoint_ids=[item['keypoint_index'] for item in selected],
                  duration_seconds=time.monotonic()-start)
@@ -475,7 +475,7 @@ class Experiment:
         self.weights = [item['weight'] for item in selected]
         initialized = self.exchange(self.vision, 'initialize',
                                     frame_payload(frame, ids=self.ids, mask_ids=[s['mask_id'] for s in selected]),
-                                    status='Initializing persistent cup identities')
+                                    status='Initializing persistent object identity')
         self.sample = observation(frame, initialized, self.ids)
         self.plan_initial_grasps()
 
@@ -599,7 +599,7 @@ class Experiment:
                 self.last_announced_phase = self.result['phase']
             self.status = self.result.get('error') or self.result['phase']
             if self.result['phase'] == 'held_unverified':
-                self.status = 'Gripper reports completion; intended cup identity is unverified'
+                self.status = 'Gripper reports completion; intended object identity is unverified'
             self.control_trace.update(location='poll_workers')
             tracked = self.vision.poll()
             if tracked is not None:

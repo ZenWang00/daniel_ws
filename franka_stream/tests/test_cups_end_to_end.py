@@ -32,7 +32,7 @@ class EndToEndTests(unittest.TestCase):
             pre = goal.copy(); pre[0] -= .07
             grasp = dict(pregrasp_pose_world=pre.tolist(), close_pose_world=goal.tolist(),
                 keypoint_index=7, width_m=.03, center_world=goal[:3].tolist(), depth_m=.02,
-                rotation_world=np.eye(3).tolist(), object_name='cup_01', score=.8)
+                rotation_world=np.eye(3).tolist(), object_name='cylinder_01', score=.8)
             semantic_calls = []
             mask_calls = []
             stages = []
@@ -193,7 +193,7 @@ class EndToEndTests(unittest.TestCase):
 
             def prepare(sample, rows, diagnostics=None):
                 self.assertEqual(experiment.ids, [7])
-                self.assertEqual(experiment.names, ['cup_01'])
+                self.assertEqual(experiment.names, ['cylinder_01'])
                 self.assertEqual(experiment.weights, [1.])
                 slot = 0 if experiment.controller is None else 1
                 if slot == 0:
@@ -215,7 +215,7 @@ class EndToEndTests(unittest.TestCase):
             def mask_selection(task, payload, arrays, directory, config):
                 stages.append('mask_selection')
                 mask_calls.append(task)
-                self.assertEqual(task, '抓取杯子')
+                self.assertEqual(task, '抓取一个黑色圆柱体')
                 self.assertEqual(payload, segmented[0])
                 np.testing.assert_array_equal(arrays['rgb'], selected_frame[0]['arrays']['rgb'])
                 # The actual async wait must continue rendering while an API is pending.
@@ -232,8 +232,8 @@ class EndToEndTests(unittest.TestCase):
                 self.assertTrue((Path(directory)/'raw_keypoints.png').is_file())
                 self.assertTrue((Path(directory)/'numbered_keypoints.png').is_file())
                 if semantic_error:
-                    raise ValueError('Cup semantic evidence is insufficient')
-                return [dict(keypoint_index=7, mask_id=1, weight=1., object_name='cup_01')]
+                    raise ValueError('Object semantic evidence is insufficient')
+                return [dict(keypoint_index=7, mask_id=1, weight=1., object_name='cylinder_01')]
 
             workers = [threading.Thread(target=serve, args=(directory, kind, handler), daemon=True)
                        for kind, handler in [('vision', vision), ('grasp', detector)]]
@@ -252,6 +252,7 @@ class EndToEndTests(unittest.TestCase):
                     self.assertGreater(frame['frame_id'], 1)
                     self.assertTrue(any(i < frame['frame_id'] for i in preview_frames))
                     session = json.loads((Path(directory)/'session.json').read_text())
+                    self.assertEqual(session['task'], '抓取一个黑色圆柱体')
                     self.assertFalse(session['requires_lb'])
                     self.assertEqual(session['input_policy'], 'neutral_stick_then_direct_a_confirm_v1')
                     self.assertEqual(session['stick_speed_m_s'], stick_speed)
@@ -285,6 +286,7 @@ class EndToEndTests(unittest.TestCase):
                     else:
                         experiment.initialize(frame)
                         self.assertEqual(experiment.controller.core.approach_speed, stick_speed)
+                        np.testing.assert_allclose(experiment.controller.core.confidence, [1.])
                         with self.assertRaises(KeyboardInterrupt):
                             experiment.loop()
                         self.assertEqual(experiment.controller.core.approach_speed, stick_speed)
@@ -324,7 +326,7 @@ class EndToEndTests(unittest.TestCase):
                     return
                 if check or mask_error:
                     self.assertEqual(semantic_calls, [])
-                    self.assertEqual(mask_calls, ['抓取杯子'] if mask_error else [])
+                    self.assertEqual(mask_calls, ['抓取一个黑色圆柱体'] if mask_error else [])
                     self.assertEqual(stages, ['segment', 'mask_selection'] if mask_error else
                                      ['segment', 'propose', 'initialize'])
                     self.assertEqual(experiment.robot.commands, [])
@@ -337,7 +339,7 @@ class EndToEndTests(unittest.TestCase):
                         self.assertEqual(experiment.grasp_retry_count, 0)
                     return
                 self.assertEqual(len(semantic_calls), 1)
-                self.assertEqual(mask_calls, ['抓取杯子'])
+                self.assertEqual(mask_calls, ['抓取一个黑色圆柱体'])
                 self.assertEqual(stages, ['segment', 'mask_selection', 'propose', 'semantic', 'initialize'])
                 self.assertTrue(any(i > frame['frame_id'] for i in preview_frames))
                 retries = [e for e in events if e['event'] == 'grasp_retry_scheduled']

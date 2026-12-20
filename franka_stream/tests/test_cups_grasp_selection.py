@@ -27,6 +27,24 @@ def validator(center, rotation, width, depth):
 
 
 class SelectionTests(unittest.TestCase):
+    def test_single_cylinder_retains_identity_through_geometry_and_control(self):
+        from cups.control import Controller
+        arrays, masks = observation(), np.ones((1, 21, 61), dtype=bool)
+        diagnostics = {}
+        grasps = select_grasps(np.array([row(.1, .99), row(0, .2)]), arrays, masks,
+                               [43], [[0, 0, .5]], validator,
+                               object_names=['cylinder_01'], diagnostics=diagnostics)
+        self.assertEqual(grasps[0]['object_name'], 'cylinder_01')
+        self.assertEqual(grasps[0]['selected_index'], 1)
+        self.assertEqual(diagnostics['surface_matching']['cups'][0]['object_name'], 'cylinder_01')
+        self.assertEqual(diagnostics['separation_checks'], [])
+        controller = Controller(grasps, [1.], [1, 0, 0])
+        result = controller.step([0., 0.], False, True,
+                                 dict(pose=np.array([-.1, 0., .5, 0., 0., 0., 1.])))
+        np.testing.assert_allclose(result['confidence'], [1.])
+        self.assertEqual(result['phase'], 'approach')
+        self.assertIsNone(result['gripper'])
+
     def test_one_cup_nearest_feasible_not_maximum_score(self):
         arrays = observation()
         masks = np.ones((1, 21, 61), dtype=bool)
