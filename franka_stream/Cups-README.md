@@ -3,7 +3,7 @@
 任务是“抓取杯子”，支持单杯和多杯。沿用原三杯实验
 `master-thesis-workspace@7f1d398d5dffbc2bec3932f290ef6993c5c8617e`：
 
-**SAM/DINO 提案 → VLM 逐杯选点和语义权重 → GraspNet 筛选 → 手柄与实测末端更新意图 → A 确认 → 接近并抓取。**
+**稳定 RGB-D → SAM → Luna 按任务筛选 mask → DINO 关键点 → Astra 逐杯选点和语义权重 → GraspNet 筛选 → 手柄与实测末端更新意图 → A 确认 → 接近并抓取。**
 
 station 运行相机、视觉、手柄和 ROS 客户端；M70q 继续运行原实时控制器。
 
@@ -20,8 +20,19 @@ cp -n franka_stream/.env.cups.example franka_stream/.env.cups
 ```
 
 在 `franka_stream/.env.cups` 填写自己的 API key。也可使用宿主环境变量
-`OPENAI_API_KEY`、`OPENAI_BASE_URL`、`CUPS_MODEL`，环境变量优先。
+`OPENAI_API_KEY`、`OPENAI_BASE_URL`、`MASK_SELECTION_MODEL`、`CUPS_MODEL`，环境变量优先。
 密钥只传入 runtime，不传入两个 GPU worker，也不写入实验日志。
+
+已有 `.env.cups` 保留自己的 key 和 API 地址，只需按需设置以下两项：
+
+```dotenv
+MASK_SELECTION_MODEL=gpt-6-luna
+CUPS_MODEL=gpt-6-astra
+```
+
+未配置模型时使用上述默认值；已有 `CUPS_MODEL` 配置仍然优先，不会被更新代码覆盖。
+本次 mask 筛选更新只修改挂载的 Python 源码和配置模板，已有可用镜像时 `git pull` 后重启即可，
+不需要重新 build 或下载模型。
 
 下面命令中的标定路径是既有基线的示例；使用 station 上实际保留的文件。
 标定文件、模型缓存和 `.env.cups` 都是本地资产，`git pull` 不会提供或覆盖它们。
@@ -39,6 +50,9 @@ python3 docker/station.py cups --check --calibration camera_calibration/baseline
 
 该命令不发送机械臂或夹爪指令，也不调用 VLM。它实际采集 RGB-D，核对相机与标定，
 检查 FR3 模型与当前状态，运行 SAM/DINO 提案、Cutie 跟踪、CUDA 扩展和完整 GraspNet 推理。
+为保留无需 API 的设备检查，DINO 在该模式下使用全部 SAM masks；报告中
+`task_mask_selection.tested` 和 `semantic_selection.tested` 为 `false`。
+只有正常预览才验证 Luna 筛选和 Astra 选点。
 检查报告写入终端显示的 `tmp/cups/session-*/checks.json`。画面中需要有带有效深度的物体。
 相机序列号、原始内参或标定坐标系不匹配时会停止，不能只改 JSON 内的序列号绕过。
 
@@ -64,7 +78,17 @@ python3 docker/station.py cups --calibration camera_calibration/baselines/d405_f
 `initial_rgbd.npz` 保存对应的校正后 RGB、米制光学深度、内参和基座外参，
 `initial_frame.json` 保存帧号、采集时间和稳定性/曝光记录。
 30 秒仍未稳定会停止初始化，并保存最后一帧的 `camera_unstable_*` 诊断（若收到过图像）；
-不会用未稳定的帧继续识别。本次纯 Python 取帧更新只需 `git pull` 后重启实验，无需重建镜像。
+不会用未稳定的帧继续识别。
+
+SAM 先对这份冻结的 RGB-D 分割，再将原图和编号 mask 图册交给小模型。
+Luna 使用 `reasoning_effort=none`，只选择任务可能涉及的已有 mask 编号，不决定最终目标或语义权重。
+相关的整物体和部件 mask 可以同时保留，例如杯身与把手；DINO 只在保留的 mask 内采点，
+Astra 再按原规则选择每只杯子的整物体 mask、一个关键点和语义权重。
+两次 API 调用都只在初始化发生，等待期间预览继续更新；保持场景静止到初始化完成。
+小模型请求超时为 30 秒，失败、空结果或无效编号会停止初始化并保存诊断，不回退到全图采点。
+
+筛选接口 `select_task_masks(task, ...)` 不限定对象类别，其他入口以后可传入笔与杯等任务；
+当前 `cups` 入口仍执行“抓取杯子”，本次没有新增自动抓笔或插笔动作。
 
 画面使用同一份经畸变校正的 D405 RGB-D，显示：
 
@@ -95,7 +119,7 @@ python3 docker/station.py cups --live --calibration camera_calibration/baselines
 此时松开 LB 或退出不会自动松手，也不会新增抬升或错误恢复动作。
 
 确认抓空才张爪，等待张爪后的有效新帧，再为同一组杯子重新生成 grasp；
-VLM 不重新评分，ID 和语义权重保留。一次尝试内抓姿固定，编号关键点继续跟踪。
+Luna 和 Astra 都不重新调用，ID 和语义权重保留。一次尝试内抓姿固定，编号关键点继续跟踪。
 
 默认末端工作区为 base 坐标 `[0,-0.7,0.02]` 至 `[0.85,0.7,0.90]` 米。
 若实验台区域不同，可通过 `--bounds-min X Y Z --bounds-max X Y Z` 显式配置；
@@ -105,6 +129,12 @@ VLM 不重新评分，ID 和语义权重保留。一次尝试内抓姿固定，�
 
 每次运行有独立 `tmp/cups/session-*`，包含相机/标定与模型信息、VLM 可见结果、
 每次尝试的固定抓姿、状态事件和两个 worker 的日志。模型保存在既有 cache 下，更新代码时复用。
+`numbered_masks.png` 和 `mask_selection_prompt.json` 保存小模型看到的编号图册及任务证据；
+`mask_selection.json` 保存选择结果、实际模型、源帧摘要和调用耗时；
+失败诊断另存为 `mask_selection_error.json`。
+`numbered_keypoints.png`、`semantic_prompt.json`、`cup_semantics.json` 继续保存后段 Astra 的证据和结果。
+`events.jsonl` 分别记录 SAM、mask 筛选、关键点生成和语义选择的耗时。
+筛选只限制关键点候选，原始 RGB-D、标定、完整 mask 几何及 GraspNet 环境碰撞上下文保留。
 
 控制核心保持原方程与参数，包括 7 cm pre-grasp 偏移、5 cm A 门控、5 mm/3° 到位容差。
 FR3 校验检查实际工具变换、工作空间及两端 IK；它不宣称证明整个机械臂运动路径无碰撞。

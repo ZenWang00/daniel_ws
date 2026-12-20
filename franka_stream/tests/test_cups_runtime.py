@@ -135,6 +135,15 @@ class SnapshotTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_api_config(p)
 
+    def test_mask_model_setting_and_environment_precedence(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'config'
+            path.write_text('MASK_SELECTION_MODEL=gpt-6-luna\nCUPS_MODEL=gpt-6-astra\n')
+            with patch.dict('os.environ', {'MASK_SELECTION_MODEL': 'environment-model'}):
+                values = load_api_config(path)
+            self.assertEqual(values['MASK_SELECTION_MODEL'], 'environment-model')
+            self.assertEqual(values['CUPS_MODEL'], 'gpt-6-astra')
+
     def test_grasp_response_cannot_be_reused_for_another_snapshot(self):
         Experiment.validate_detection(self.frame, self.response)
         self.response['payload']['frame_id'] = 4

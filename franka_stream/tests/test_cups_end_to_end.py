@@ -12,13 +12,14 @@ import numpy as np
 
 from cups.ipc import serve
 from cups.run import Experiment
+from cups.vision_worker import frame_digest, frame_from_request
 
 
 class EndToEndTests(unittest.TestCase):
-    def exercise(self, live):
+    def exercise(self, live, *, check=False, mask_error=False):
         with tempfile.TemporaryDirectory() as directory:
             args = argparse.Namespace(session=directory, calibration='unused', device='unused',
-                api_config=None, live=live, check=False, headless=True,
+                api_config=None, live=live, check=check, headless=True,
                 bounds_min=[0., -.7, .02], bounds_max=[.85, .7, .9])
             experiment = Experiment(args)
             pose = np.array([.5, 0, .3, 0, 0, 0, 1.])
@@ -28,6 +29,9 @@ class EndToEndTests(unittest.TestCase):
                 keypoint_index=7, width_m=.03, center_world=goal[:3].tolist(), depth_m=.02,
                 rotation_world=np.eye(3).tolist(), object_name='cup_01', score=.8)
             semantic_calls = []
+            mask_calls = []
+            stages = []
+            segmented = []
             detections = []
             camera_counter = [0]
             selected_frame = []
@@ -64,6 +68,7 @@ class EndToEndTests(unittest.TestCase):
                 def snapshot(self):
                     return dict(pose=self.pose.copy(), q=np.zeros(7), F_T_EE=np.eye(4),
                                 frame='fr3_link0', age=0., width=.08, width_age=0.)
+                def interfaces(self): return dict(ready=True)
                 def send_pose(self, value):
                     assert self.live
                     self.commands.append(value.copy()); self.pose = value.copy()
@@ -106,23 +111,55 @@ class EndToEndTests(unittest.TestCase):
                 def close(self): pass
 
             def vision(op, payload, arrays):
-                if op == 'propose':
+                if op == 'check':
+                    return dict(ready=True), {}
+                if op == 'segment':
+                    stages.append(op)
                     self.assertEqual(payload['config']['bounds_min'], args.bounds_min)
                     self.assertEqual(payload['frame_id'], selected_frame[0]['frame_id'])
                     self.assertEqual(payload['captured_at'], selected_frame[0]['captured_at'])
                     for key, value in selected_frame[0]['arrays'].items():
                         np.testing.assert_array_equal(arrays[key], value)
+                    info = dict(frame_id=payload['frame_id'], captured_at=payload['captured_at'],
+                        frame_sha256=frame_digest(frame_from_request(payload, arrays)),
+                        masks=[dict(mask_id=1, area_px=100, bbox_xywh=[10, 10, 10, 10]),
+                               dict(mask_id=2, area_px=1024, bbox_xywh=[0, 0, 32, 32])])
+                    segmented.append(info)
+                    return info, dict(numbered_masks_rgb=arrays['rgb'], rgb=arrays['rgb'])
+                if op == 'propose':
+                    stages.append(op)
+                    self.assertEqual(arrays, {})
+                    self.assertEqual(payload['selected_mask_ids'], [1, 2] if check else [1])
+                    for key in ('frame_id', 'captured_at', 'frame_sha256'):
+                        self.assertEqual(payload[key], segmented[0][key])
                     return dict(frame_id=payload['frame_id'], mask_members={'1': [7]},
                         candidates=[dict(id=7, world=goal[:3].tolist(), pixel_rc=[16, 16])]), dict(
-                            numbered_rgb=arrays['rgb'], rgb=arrays['rgb'])
+                            numbered_rgb=selected_frame[0]['arrays']['rgb'], rgb=selected_frame[0]['arrays']['rgb'])
+                if op == 'initialize':
+                    stages.append(op)
                 return dict(frame_id=payload['frame_id'], captured_at=payload['captured_at'], ids=[7]), dict(
                     points=goal[None, :3], masks=np.ones((1, 32, 32), dtype=bool))
 
             def detector(op, payload, arrays):
+                if op == 'check':
+                    return dict(ready=True), {}
                 detections.append(payload.copy())
                 return payload, dict(rows=np.ones((1, 17)))
 
+            def mask_selection(task, payload, arrays, directory, config):
+                stages.append('mask_selection')
+                mask_calls.append(task)
+                self.assertEqual(task, '抓取杯子')
+                self.assertEqual(payload, segmented[0])
+                np.testing.assert_array_equal(arrays['rgb'], selected_frame[0]['arrays']['rgb'])
+                # The actual async wait must continue rendering while an API is pending.
+                time.sleep(.06)
+                if mask_error:
+                    raise ValueError('No relevant masks')
+                return [1]
+
             def semantics(*args):
+                stages.append('semantic')
                 semantic_calls.append(1)
                 return [dict(keypoint_index=7, mask_id=1, weight=1., object_name='cup_01')]
 
@@ -132,6 +169,7 @@ class EndToEndTests(unittest.TestCase):
             try:
                 with patch('cups.run.D405', Camera), patch('cups.run.CupPad', Pad), \
                      patch('cups.robot.Robot', Robot), patch('cups.kinematics.Validator', Validator), \
+                     patch('cups.mask_selection.select_task_masks', side_effect=mask_selection), \
                      patch('cups.semantic.select_cups', side_effect=semantics), \
                      patch.object(experiment, 'show', side_effect=lambda f, state=None: preview_frames.append(f['frame_id'])), \
                      patch.object(experiment, 'prepare', return_value=[grasp]):
@@ -149,10 +187,33 @@ class EndToEndTests(unittest.TestCase):
                     from PIL import Image
                     np.testing.assert_array_equal(np.asarray(Image.open(Path(directory)/'initial_rgb.png')),
                                                   frame['arrays']['rgb'])
-                    experiment.initialize(frame)
-                    with self.assertRaises(KeyboardInterrupt):
-                        experiment.loop()
+                    if check:
+                        experiment.check(frame)
+                        checks = json.loads((Path(directory)/'checks.json').read_text())
+                        self.assertFalse(checks['task_mask_selection']['tested'])
+                        self.assertFalse(checks['semantic_selection']['tested'])
+                        self.assertFalse(checks['robot_commands_sent'])
+                    elif mask_error:
+                        with self.assertRaisesRegex(ValueError, 'No relevant masks'):
+                            experiment.initialize(frame)
+                    else:
+                        experiment.initialize(frame)
+                        with self.assertRaises(KeyboardInterrupt):
+                            experiment.loop()
+                if check or mask_error:
+                    self.assertEqual(semantic_calls, [])
+                    self.assertEqual(mask_calls, ['抓取杯子'] if mask_error else [])
+                    self.assertEqual(stages, ['segment', 'mask_selection'] if mask_error else
+                                     ['segment', 'propose', 'initialize'])
+                    self.assertEqual(experiment.robot.commands, [])
+                    self.assertEqual(experiment.robot.actions, [])
+                    if mask_error:
+                        self.assertEqual(detections, [])
+                    return
                 self.assertEqual(len(semantic_calls), 1)
+                self.assertEqual(mask_calls, ['抓取杯子'])
+                self.assertEqual(stages, ['segment', 'mask_selection', 'propose', 'semantic', 'initialize'])
+                self.assertTrue(any(i > frame['frame_id'] for i in preview_frames))
                 if live:
                     self.assertEqual(experiment.controller.phase, 'held_unverified')
                     self.assertEqual(experiment.robot.actions, ['grasp', 'open', 'grasp'])
@@ -172,6 +233,12 @@ class EndToEndTests(unittest.TestCase):
 
     def test_live_adapter_empty_retry_retains_semantics_then_holds_unverified(self):
         self.exercise(True)
+
+    def test_check_exercises_all_masks_without_either_vlm_call(self):
+        self.exercise(False, check=True)
+
+    def test_mask_selection_failure_stops_before_points_semantics_or_commands(self):
+        self.exercise(True, mask_error=True)
 
 
 if __name__ == '__main__':

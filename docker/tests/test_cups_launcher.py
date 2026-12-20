@@ -46,7 +46,8 @@ class CupsLauncherTests(unittest.TestCase):
         (root / 'calibration.json').write_text('{}')
         (root / '.env.cups').write_text('OPENAI_API_KEY=private-value\n')
         commands, prefixes = [], []
-        env = {'DANIEL_CACHE_DIR': str(root / 'cache'), 'OPENAI_API_KEY': 'private-value'}
+        env = {'DANIEL_CACHE_DIR': str(root / 'cache'), 'OPENAI_API_KEY': 'private-value',
+               'MASK_SELECTION_MODEL': 'gpt-6-luna', 'CUPS_MODEL': 'gpt-6-astra'}
 
         def process(command, **kwargs):
             commands.append(command)
@@ -86,6 +87,11 @@ class CupsLauncherTests(unittest.TestCase):
         self.assertIn('/workspace/daniel_ws/calibration.json', runtime)
         self.assertIn('/workspace/daniel_ws/.env.cups', runtime)
         self.assertIn('OPENAI_API_KEY', runtime)
+        self.assertIn('MASK_SELECTION_MODEL', runtime)
+        self.assertIn('CUPS_MODEL', runtime)
+        for command in commands[:-1]:
+            self.assertNotIn('MASK_SELECTION_MODEL', command)
+            self.assertNotIn('CUPS_MODEL', command)
         self.assertFalse(any('private-value' in word for command in commands for word in command))
         self.assertEqual(prefixes, [(True, True), (False, False)])
         prepare.assert_called_once()

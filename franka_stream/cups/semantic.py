@@ -12,7 +12,7 @@ import numpy as np
 
 
 TASK = "抓取杯子"
-DEFAULT_MODEL = "gpt-6-sol"
+DEFAULT_MODEL = "gpt-6-astra"
 INSTRUCTION = """The operator's task is 抓取杯子 (grasp a cup). Identify ALL distinct
 visible physical cups/mugs in this measured RGB-D scene, with no fixed cup count.
 For EACH cup select one existing whole-object SAM mask and ONE existing numbered

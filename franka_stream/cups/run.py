@@ -16,10 +16,11 @@ from .camera import D405
 from .display import render, input_mapping
 from .input import CupPad, InputGate
 from .ipc import WorkerClient, atomic_json
+from .semantic import TASK
 
 
 def load_api_config(path=None):
-    keys = ('OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CUPS_MODEL')
+    keys = ('OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CUPS_MODEL', 'MASK_SELECTION_MODEL')
     values = {}
     if path:
         for line in Path(path).read_text().splitlines():
@@ -28,7 +29,7 @@ def load_api_config(path=None):
                 continue
             key, sep, value = line.partition('=')
             if not sep or key.strip() not in keys:
-                raise ValueError('Cup API config accepts only OPENAI_API_KEY, OPENAI_BASE_URL, CUPS_MODEL')
+                raise ValueError('Cup API config accepts only ' + ', '.join(keys))
             values[key.strip()] = value.strip().strip('\"\'')
     values.update({key: os.environ[key] for key in keys if os.environ.get(key)})
     return values
@@ -180,7 +181,7 @@ class Experiment:
         self.validator = Validator(snapshot, self.bounds_min, self.bounds_max)
         manifest_bytes = (Path(__file__).resolve().parents[2]/'docker/cups-models.json').read_bytes()
         model_manifest = json.loads(manifest_bytes)
-        atomic_json(self.directory/'session.json', dict(baseline_commit=BASELINE_COMMIT, task='抓取杯子',
+        atomic_json(self.directory/'session.json', dict(baseline_commit=BASELINE_COMMIT, task=TASK,
                     mode='check' if self.args.check else ('live' if self.args.live else 'preview'),
                     camera=self.camera.manifest, cups_fixed_per_attempt=True,
                     initial_frame=frame_payload(frame), camera_startup=frame['startup_stability'],
@@ -204,8 +205,13 @@ class Experiment:
         for name, client in [('vision', self.vision), ('grasp', self.grasp)]:
             checks[name] = self.exchange(client, 'check', status=f'Checking {name} models and CUDA')['payload']
         config = dict(bounds_min=self.bounds_min.tolist(), bounds_max=self.bounds_max.tolist())
-        proposal = self.exchange(self.vision, 'propose', frame_payload(frame, config=config), frame['arrays'],
-                                 'Checking actual SAM/DINO proposal on D405')
+        segmented = self.exchange(self.vision, 'segment', frame_payload(frame, config=config), frame['arrays'],
+                                  'Checking actual SAM segmentation on D405')
+        # This device/model smoke check deliberately exercises all masks without API access.
+        proposal = self.propose(segmented, [m['mask_id'] for m in segmented['payload']['masks']],
+                                'Checking DINO proposals; task mask selection is not tested')
+        checks['task_mask_selection'] = dict(tested=False, reason='Device/model check does not call VLM APIs')
+        checks['semantic_selection'] = dict(tested=False, reason='Device/model check does not call VLM APIs')
         members = proposal['payload']['mask_members']
         mask, keys = next(((int(mask), keys) for mask, keys in members.items() if keys), (None, None))
         if mask is None:
@@ -270,11 +276,29 @@ class Experiment:
 
     def initialize(self, frame):
         from .semantic import select_cups
+        from .mask_selection import select_task_masks
         config = dict(bounds_min=self.bounds_min.tolist(), bounds_max=self.bounds_max.tolist())
-        proposal = self.exchange(self.vision, 'propose', frame_payload(frame, config=config), frame['arrays'],
-                                 'SAM/DINO cup proposals; keep scene stationary during initialization')
+        api_config = load_api_config(self.args.api_config)
+        start = time.monotonic()
+        segmented = self.exchange(self.vision, 'segment', frame_payload(frame, config=config), frame['arrays'],
+                                  'SAM segmentation; keep scene stationary during initialization')
+        self.log('segmentation_ready', frame_id=frame['frame_id'],
+                 mask_count=len(segmented['payload']['masks']), duration_seconds=time.monotonic()-start)
+        start = time.monotonic()
+        mask_ids = self.future(select_task_masks, TASK, segmented['payload'], segmented['arrays'],
+                               self.directory, api_config, status='Selecting task-relevant masks with the small model')
+        self.log('task_masks_selected', task=TASK, frame_id=frame['frame_id'], mask_ids=mask_ids,
+                 duration_seconds=time.monotonic()-start)
+        print(f"Task mask selection: retained {len(mask_ids)}/{len(segmented['payload']['masks'])} masks; "
+              f"details: {self.directory / 'mask_selection.json'}", flush=True)
+        start = time.monotonic()
+        proposal = self.propose(segmented, mask_ids, 'Generating keypoints inside task-relevant masks')
+        self.log('keypoints_ready', frame_id=frame['frame_id'],
+                 candidate_count=len(proposal['payload']['candidates']), duration_seconds=time.monotonic()-start)
+        start = time.monotonic()
         selected = self.future(select_cups, proposal['payload'], proposal['arrays'], self.directory,
-                               load_api_config(self.args.api_config), status='Selecting cup keypoints and semantic priors')
+                               api_config, status='Selecting cup keypoints and semantic priors')
+        self.log('semantics_ready', frame_id=frame['frame_id'], duration_seconds=time.monotonic()-start)
         self.ids = [item['keypoint_index'] for item in selected]
         self.names = [item['object_name'] for item in selected]
         self.weights = [item['weight'] for item in selected]
@@ -287,6 +311,13 @@ class Experiment:
         self.validate_detection(self.sample['frame'], detected)
         grasps = self.future(self.prepare, self.sample, detected['arrays']['rows'], status='Checking FR3 endpoint IK')
         self.install_grasps(self.sample, grasps)
+
+    def propose(self, segmented, mask_ids, status):
+        """Reuse the worker's frozen SAM snapshot, never a newer preview frame."""
+        payload = segmented['payload']
+        return self.exchange(self.vision, 'propose', dict(
+            frame_id=payload['frame_id'], captured_at=payload['captured_at'],
+            frame_sha256=payload['frame_sha256'], selected_mask_ids=mask_ids), status=status)
 
     def loop(self):
         pending_frame = None

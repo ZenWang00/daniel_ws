@@ -2,6 +2,70 @@
 
 日期：2026-12-18。算法基线：`master-thesis-workspace@7f1d398d5dffbc2bec3932f290ef6993c5c8617e`。
 
+## 2026-12-20：任务相关 mask 筛选
+
+初始化新增 `SAM → Luna 筛选 mask → DINO 采点 → Astra 语义选点`。
+Luna 默认 `gpt-6-luna`、`reasoning_effort=none`；后段默认 `gpt-6-astra`。
+筛选函数接受任务文本，当前只接入抓杯入口，未接入持笔插杯或新增抓笔动作。
+工作空间、采点算法/阈值、GraspNet 筛选及控制核心保持原样。
+
+### 自动化回归
+
+共 **247 项独立测试通过**，分两个现有环境运行：
+
+- Python 3.12 + RealSense SDK + Pinocchio 环境：**241 passed, 6 skipped**（15.69 秒）。
+  跳过的 6 项需要 Torch/sklearn，在下面的视觉环境实际运行。
+- 视觉环境：上述 6 项实际 mask 过滤/CPU 聚类测试 **6 passed**（3.57 秒）。
+- 增加终端选择数量输出后，4 项完整 runner/IPC 回归再次通过（9.20 秒）。
+
+```bash
+PYTHONPATH="franka_stream:ReKepLab/ReKep:${PYTHONPATH:-}" python -m pytest -q -rs \
+  franka_stream/tests docker/tests \
+  camera_calibration/test_transform_points.py camera_calibration/test_eye_to_hand.py
+# 使用已安装 Torch/sklearn 的视觉 Python 环境运行：
+PYTHONPATH="franka_stream:ReKepLab/ReKep:${PYTHONPATH:-}" python -m pytest -q -rs \
+  franka_stream/tests/test_cups_vision_masks.py
+```
+
+新增覆盖：严格 `segment → propose → initialize` 顺序、帧/时间/摘要绑定、原始 mask ID、
+背景 mask 不通过成员关系重新进入、整物体与部件 mask 共存、点位于保留区域、
+通用抓杯/笔放杯任务输入、结果缓存、无效/重复/空 ID、拒绝/超时/畸形及非有限 JSON、
+失败诊断与凭据脱敏。完整流程验证初始化期间预览继续刷新、筛选失败不进入采点和动作、
+抓空重试不重跑任一 VLM、预览不发动作。`--check` 不调用 API，并报告两段语义检查未执行。
+
+### 已有真实图像的离线回放
+
+对用户保存的两次稳定 D405 RGB-D，使用生产代码和清单校验后的 SAM-vit_b、
+DINOv2-vits14-reg4 权重，实际调用 Luna 和 Astra。模型推理使用本地 Torch 2.15.0+cpu；
+没有连接相机、ROS 或机器人。SAM masks 在前后对比中完全相同，未用模拟模型替代。
+
+| 场景 | SAM masks | Luna 保留 | 原关键点数 → 筛选后 | Luna 单次 API 耗时 | Astra 后段 |
+|---|---:|---:|---:|---:|---|
+| 稳定 RGB-D 1（frame 30） | 32 | 6 | 36 → 3 | 2.92 秒 | 两杯通过，权重各 0.5 |
+| 稳定 RGB-D 2（frame 33） | 28 | 6 | 29 → 2 | 1.90 秒 | 两杯通过，权重各 0.5 |
+
+两次均保留两只杯子及其相关部件；排除了柜子、桌面和机器人 masks。
+筛选后的所有关键点都位于保留 masks 内，成员表没有重新引入被排除的 ID。
+原全局 MeanShift 的输入减少，因此关键点的具体位置/编号可能变化；算法和阈值未改。
+这些单次网络调用耗时不是统计延迟保证，也不代表 station 上的整段初始化速度。
+本轮未重测 GraspNet、跟踪或物理抓取；此前候选种子/深度匹配问题不由本次筛选验证解决。
+
+另使用历史 `capture-14` 持笔与双杯 RGB 图像测试通用任务筛选（仅 RGB，无深度或动作验证）。
+自动 SAM 的 50 张 masks 与历史人工提示生成的细笔参考 mask 全部零交集；参考 mask 不是独立真值。
+任务仅写“将笔放入杯子中”时，Luna 返回了合法 ID，但误把机器人/按钮等部件当作相关对象，
+因此这次语义筛选**未通过**。任务补全为“将夹爪已经握住的笔放入桌上的杯子中”后，
+Luna 正确返回 `insufficient_evidence`，代码在关键点生成之前停止并保存诊断。
+这说明结构校验不保证语义正确，筛选也不能补出 SAM 遗漏的细笔；不能据此宣称插笔流程可用。
+本次按约定保持 SAM 算法不变，不静默切换模型、全选 masks 或新增机器人动作。
+
+### station 验收与更新
+
+此次只修改工作区挂载源码与配置模板，无新依赖、模型权重或镜像构建改动。
+`git pull --ff-only` 后重启实验即可；本地 API key 和标定文件保留。
+已有 `.env.cups` 若设置了旧 `CUPS_MODEL`，需将它改为 `gpt-6-astra` 或用环境变量覆盖。
+默认预览会实际验证 Luna/Astra 两段调用；`--check` 仍只验证设备、模型与 ROS 接口。
+RTX 5070 上的初始化耗时、当前场景召回率、实际跟踪及抓取仍需 station 验收。
+
 ## 2026-12-20：初始化等待稳定 RGB-D
 
 修正启动时直接冻结首张图像的问题：预览持续更新，初始化等待至少 30 份不同的同步帧、

@@ -224,9 +224,13 @@ class VisionModels:
         self.cutie = None
         self.ids = []
         self.first_id = None
+        self.candidates = None
 
     @torch.inference_mode()
-    def propose(self, frame):
+    def segment(self, frame):
+        """Cache SAM's original masks before task-dependent keypoint selection."""
+        if self.first_id is not None:
+            raise ValueError("Segment only once per trial")
         main = frame["views"][0]
         rgb = np.asarray(main["rgb"])
         # SAM-B's full-image encoder peaks near 2.8 GiB on this scene. Stage
@@ -239,10 +243,40 @@ class VisionModels:
         masks = _sam_masks(rgb, sam_device)
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
-        self.dino = _load_dino(self.device)
+        self.masks = {}
+        metadata = []
+        for mask_id, value in enumerate(masks):
+            mask = np.array(value, copy=True)
+            if mask.dtype != bool or mask.shape != rgb.shape[:2] or not mask.any():
+                raise ValueError("SAM must return nonempty boolean masks in full-image coordinates")
+            mask.setflags(write=False)
+            self.masks[mask_id] = mask
+            rows, cols = np.where(mask)
+            metadata.append(dict(mask_id=mask_id, area_px=int(mask.sum()),
+                                 bbox_xywh=[int(cols.min()), int(rows.min()),
+                                            int(cols.max()-cols.min()+1), int(rows.max()-rows.min()+1)]))
+        if not self.masks:
+            raise ValueError("SAM returned no masks for task selection")
         self.first_id = frame["frame_id"]
+        return dict(masks=metadata, numbered_masks_rgb=_annotate(rgb, [], self.masks))
+
+    @torch.inference_mode()
+    def propose(self, frame, selected_mask_ids):
+        """Generate points only in the task selector's retained SAM masks."""
+        if self.first_id != frame["frame_id"] or self.candidates is not None:
+            raise ValueError("Propose exactly once after segmentation of the same frame")
+        if (not isinstance(selected_mask_ids, list) or not selected_mask_ids
+                or any(type(i) is not int or i not in self.masks for i in selected_mask_ids)
+                or len(set(selected_mask_ids)) != len(selected_mask_ids)):
+            raise ValueError("Select distinct existing SAM mask IDs before generating keypoints")
+        # Filter the stored masks, not only the sampler input: otherwise a removed
+        # background mask could re-enter through pixel membership below.
+        keep = set(selected_mask_ids)
+        self.masks = {i: mask for i, mask in self.masks.items() if i in keep}
+        main = frame["views"][0]
+        rgb = np.asarray(main["rgb"])
+        self.dino = _load_dino(self.device)
         self.first_grid = _patch_grid(self.dino, main, self.device)
-        self.masks = dict(enumerate(masks))
         self.candidates = _propose_points(self.first_grid, world_points(main), self.masks, self.config)
         if not self.visual_tracking:
             self.dino = None

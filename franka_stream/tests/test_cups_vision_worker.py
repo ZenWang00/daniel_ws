@@ -17,10 +17,18 @@ def frame(frame_id=1):
 class Models:
     def __init__(self, config):
         self.ids = []
+        self.calls = []
 
-    def propose(self, frame):
+    def segment(self, frame):
+        self.calls.append(("segment", frame))
+        return dict(masks=[dict(mask_id=2, area_px=784, bbox_xywh=[0, 0, 28, 28]),
+                           dict(mask_id=7, area_px=1, bbox_xywh=[14, 14, 1, 1])],
+                    numbered_masks_rgb=frame["views"][0]["rgb"])
+
+    def propose(self, frame, selected_mask_ids):
+        self.calls.append(("propose", frame, selected_mask_ids))
         return dict(candidates=[dict(id=5, world=[0, 0, .5], pixel_rc=[14, 14])],
-                    mask_members={2: [5]}, numbered_rgb=frame["views"][0]["rgb"])
+                    mask_members={i: [5] for i in selected_mask_ids}, numbered_rgb=frame["views"][0]["rgb"])
 
     def initialize(self, frame, masks, ids):
         self.ids = ids
@@ -32,6 +40,14 @@ class Models:
 
 
 class VisionTests(unittest.TestCase):
+    def segment(self, worker):
+        metadata, _ = worker("segment", *frame())
+        return {key: metadata[key] for key in ("frame_id", "captured_at", "frame_sha256")}
+
+    def propose(self, worker):
+        payload = self.segment(worker)
+        return worker("propose", dict(payload, selected_mask_ids=[2]), {})
+
     def test_snapshot_copies_sensor_buffers(self):
         payload, arrays = frame()
         frozen = frame_from_request(payload, arrays)
@@ -42,14 +58,15 @@ class VisionTests(unittest.TestCase):
     def test_original_frame_identity_cannot_be_replaced(self):
         worker = VisionWorker(Models)
         payload, arrays = frame()
-        worker("propose", payload, arrays)
+        metadata, _ = worker("segment", payload, arrays)
+        worker("propose", dict(metadata, selected_mask_ids=[2]), {})
         arrays["depth"][:] = .6
         with self.assertRaisesRegex(ValueError, "differs"):
             worker("initialize", dict(payload, ids=[5], mask_ids=[2]), arrays)
 
     def test_single_cup_stable_ids_and_monotonic_frames(self):
         worker = VisionWorker(Models)
-        worker("propose", *frame())
+        self.propose(worker)
         metadata, arrays = worker("initialize", dict(frame_id=1, ids=[5], mask_ids=[2]), {})
         self.assertEqual(metadata["ids"], [5])
         self.assertEqual(arrays["points"].shape, (1, 3))
@@ -59,6 +76,8 @@ class VisionTests(unittest.TestCase):
             worker("track", *frame(2))
         with self.assertRaisesRegex(ValueError, "once"):
             worker("propose", *frame(3))
+        with self.assertRaisesRegex(ValueError, "once"):
+            worker("segment", *frame(3))
 
     def test_frame_conventions_fail_closed(self):
         payload, arrays = frame()
@@ -68,12 +87,88 @@ class VisionTests(unittest.TestCase):
 
     def test_tracking_cannot_change_calibration(self):
         worker = VisionWorker(Models)
-        worker("propose", *frame())
+        self.propose(worker)
         worker("initialize", dict(frame_id=1, ids=[5], mask_ids=[2]), {})
         payload, arrays = frame(2)
         arrays["T_base_camera"][0, 3] = .1
         with self.assertRaisesRegex(ValueError, "calibration"):
             worker("track", payload, arrays)
+
+    def test_segment_has_no_keypoint_proposal_and_preserves_snapshot(self):
+        worker = VisionWorker(Models)
+        payload, arrays = frame()
+        metadata, images = worker("segment", payload, arrays)
+        self.assertEqual([record["mask_id"] for record in metadata["masks"]], [2, 7])
+        self.assertEqual([call[0] for call in worker.models.calls], ["segment"])
+        self.assertNotIn("candidates", metadata)
+        self.assertEqual(set(images), {"rgb", "numbered_masks_rgb"})
+        arrays["rgb"][:] = 255
+        arrays["depth"][:] = .6
+        proposed, proposed_images = worker("propose", dict(metadata, selected_mask_ids=[7, 2]), {})
+        self.assertEqual(set(proposed["mask_members"]), {"2", "7"})
+        self.assertEqual(proposed["frame_sha256"], metadata["frame_sha256"])
+        self.assertFalse(proposed_images["rgb"].any())
+        self.assertIs(worker.models.calls[0][1], worker.models.calls[1][1])
+        self.assertEqual(float(worker.models.calls[1][1]["views"][0]["depth"][0, 0]), .5)
+        self.assertEqual(worker.models.calls[1][2], [7, 2])
+
+    def test_proposal_requires_segmentation_and_initialization_requires_proposal(self):
+        worker = VisionWorker(Models)
+        with self.assertRaisesRegex(ValueError, "after segmentation"):
+            worker("propose", dict(frame_id=1, selected_mask_ids=[2]), {})
+        payload = self.segment(worker)
+        with self.assertRaisesRegex(ValueError, "after proposal"):
+            worker("initialize", dict(payload, ids=[5], mask_ids=[2]), {})
+        worker("propose", dict(payload, selected_mask_ids=[2]), {})
+        with self.assertRaisesRegex(ValueError, "once"):
+            worker("propose", dict(payload, selected_mask_ids=[2]), {})
+
+    def test_proposal_rejects_invalid_mask_ids_before_model_inference(self):
+        for value in (None, [], [2, 2], [5], [True], [2.0], ["2"], [[2]], "2"):
+            with self.subTest(selected=value):
+                worker = VisionWorker(Models)
+                payload = self.segment(worker)
+                with self.assertRaisesRegex(ValueError, "distinct existing"):
+                    worker("propose", dict(payload, selected_mask_ids=value), {})
+                self.assertEqual([call[0] for call in worker.models.calls], ["segment"])
+
+    def test_proposal_rejects_wrong_frame_time_and_digest(self):
+        for extra in (dict(frame_id=2), dict(frame_id=True), dict(captured_at=2.),
+                      dict(frame_sha256="wrong"), dict(frame_sha256=None)):
+            with self.subTest(extra=extra):
+                worker = VisionWorker(Models)
+                payload = dict(self.segment(worker), selected_mask_ids=[2])
+                payload.update(extra)
+                with self.assertRaisesRegex(ValueError, "exact segmentation frame"):
+                    worker("propose", payload, {})
+
+    def test_proposal_rejects_replacement_arrays(self):
+        worker = VisionWorker(Models)
+        payload = self.segment(worker)
+        _, arrays = frame()
+        arrays["depth"][:] = .6
+        with self.assertRaisesRegex(ValueError, "differs"):
+            worker("propose", dict(payload, selected_mask_ids=[2]), arrays)
+
+    def test_initialization_cannot_select_a_removed_mask_or_wrong_point(self):
+        for ids, masks in (([5], [7]), ([6], [2]), ([True], [2]), ([5], [True])):
+            with self.subTest(ids=ids, masks=masks):
+                worker = VisionWorker(Models)
+                self.propose(worker)
+                with self.assertRaisesRegex(ValueError, "distinct mask and original ID"):
+                    worker("initialize", dict(frame_id=1, ids=ids, mask_ids=masks), {})
+
+    def test_worker_rejects_background_membership_reintroduced_by_model(self):
+        class BrokenModels(Models):
+            def propose(self, frame, selected_mask_ids):
+                result = super().propose(frame, selected_mask_ids)
+                result["mask_members"][7] = [5]
+                return result
+
+        worker = VisionWorker(BrokenModels)
+        payload = self.segment(worker)
+        with self.assertRaisesRegex(ValueError, "only selected masks"):
+            worker("propose", dict(payload, selected_mask_ids=[2]), {})
 
 
 if __name__ == "__main__":

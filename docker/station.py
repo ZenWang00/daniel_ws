@@ -393,7 +393,7 @@ def run_cups(args, env):
                                     '-e', 'FASTRTPS_DEFAULT_PROFILES_FILE=' + profile,
                                     '-e', 'FASTDDS_DEFAULT_PROFILES_FILE=' + profile]
         # Forward selected names, never secret values in the command or logs.
-        for key in ('OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CUPS_MODEL'):
+        for key in ('OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CUPS_MODEL', 'MASK_SELECTION_MODEL'):
             if env.get(key):
                 command += ['-e', key]
         command += ['runtime', 'python', '-m', 'cups.run', '--session', mounted_session,

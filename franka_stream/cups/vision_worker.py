@@ -57,6 +57,10 @@ class VisionWorker:
         self.camera_signature = None
         self.last_captured_at = None
         self.config = None
+        self.initial_digest = None
+        self.mask_ids = None
+        self.proposed = False
+        self.proposal_members = None
 
     def _model(self, payload):
         config = dict(DEFAULT_CONFIG, **payload.get("config", {}))
@@ -77,33 +81,70 @@ class VisionWorker:
             from .vision_models import check_models
             return check_models(), {}
         model = self._model(payload)
-        if op == "propose":
+        if op == "segment":
             if self.initial is not None or self.ids is not None:
-                raise ValueError("Propose only once per trial; restart worker for a new trial")
+                raise ValueError("Segment only once per trial; restart worker for a new trial")
             frame = frame_from_request(payload, arrays)
-            result = model.propose(frame)
+            result = model.segment(frame)
+            records = result["masks"]
+            if (not isinstance(records, list) or not records
+                    or any(not isinstance(record, dict) or type(record.get("mask_id")) is not int
+                           or record["mask_id"] < 0 for record in records)
+                    or len({record["mask_id"] for record in records}) != len(records)):
+                raise ValueError("Segmentation must return distinct original mask IDs")
             self.initial = frame
+            self.initial_digest = frame_digest(frame)
+            self.mask_ids = {record["mask_id"] for record in records}
             view = frame["views"][0]
             self.camera_signature = (view["depth"].shape, view["intrinsic"].tobytes(),
                                      view["T_base_camera"].tobytes())
             return dict(frame_id=frame["frame_id"], captured_at=frame["captured_at"],
-                        frame_sha256=frame_digest(frame), candidates=result["candidates"],
+                        frame_sha256=self.initial_digest, masks=records), {
+                            "numbered_masks_rgb": result["numbered_masks_rgb"], "rgb": view["rgb"]}
+        if op == "propose":
+            if self.initial is None or self.proposed or self.ids is not None:
+                raise ValueError("Propose exactly once after segmentation")
+            if (type(payload.get("frame_id")) is not int
+                    or payload["frame_id"] != self.initial["frame_id"]
+                    or payload.get("captured_at") != self.initial["captured_at"]
+                    or payload.get("frame_sha256") != self.initial_digest):
+                raise ValueError("Propose must refer to the exact segmentation frame and digest")
+            if arrays and frame_digest(frame_from_request(payload, arrays)) != self.initial_digest:
+                raise ValueError("Propose frame differs from the segmentation snapshot")
+            selected = payload.get("selected_mask_ids")
+            if (not isinstance(selected, list) or not selected
+                    or any(type(i) is not int or i not in self.mask_ids for i in selected)
+                    or len(set(selected)) != len(selected)):
+                raise ValueError("Select distinct existing mask IDs before keypoint proposal")
+            frame = self.initial
+            result = model.propose(frame, selected)
+            members = result["mask_members"]
+            if not members or any(i not in selected for i in members):
+                raise ValueError("Keypoint memberships must use only selected masks")
+            self.proposed = True
+            self.proposal_members = members
+            return dict(frame_id=frame["frame_id"], captured_at=frame["captured_at"],
+                        frame_sha256=self.initial_digest, candidates=result["candidates"],
                         mask_members={str(k): v for k, v in result["mask_members"].items()}), {
                             "numbered_rgb": result["numbered_rgb"], "rgb": frame["views"][0]["rgb"]}
         if op == "initialize":
-            if self.initial is None or self.ids is not None:
+            if self.initial is None or not self.proposed or self.ids is not None:
                 raise ValueError("Initialize exactly once after proposal")
-            if payload.get("frame_id") != self.initial["frame_id"]:
+            if (type(payload.get("frame_id")) is not int
+                    or payload["frame_id"] != self.initial["frame_id"]
+                    or ("captured_at" in payload and payload["captured_at"] != self.initial["captured_at"])):
                 raise ValueError("Initialize must refer to the proposal frame")
             if arrays:
                 frame = frame_from_request(payload, arrays)
                 if frame_digest(frame) != frame_digest(self.initial):
                     raise ValueError("Initialize frame differs from the proposal snapshot")
             ids, masks = payload["ids"], payload["mask_ids"]
-            if (not isinstance(ids, list) or not ids or len(set(ids)) != len(ids)
-                    or any(type(i) is not int for i in ids)
+            if (not isinstance(ids, list) or not ids or any(type(i) is not int for i in ids)
+                    or len(set(ids)) != len(ids)
                     or not isinstance(masks, list) or len(masks) != len(ids)
-                    or len(set(masks)) != len(masks) or any(type(i) is not int for i in masks)):
+                    or any(type(i) is not int for i in masks) or len(set(masks)) != len(masks)
+                    or any(mask not in self.proposal_members or key not in self.proposal_members[mask]
+                           for key, mask in zip(ids, masks))):
                 raise ValueError("Select one distinct mask and original ID for every cup")
             frame = self.initial
             result = model.initialize(frame, masks, ids)

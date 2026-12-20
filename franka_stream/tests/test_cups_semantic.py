@@ -65,6 +65,7 @@ class SemanticTests(unittest.TestCase):
                 second = select_cups(proposal(), arrays, directory, {})
                 self.assertEqual(first, second)
                 self.assertEqual(api.call_count, 1)
+                self.assertEqual(json.loads(api.call_args.args[0].data)['model'], 'gpt-6-astra')
             changed = proposal()
             changed["frame_id"] += 1
             with self.assertRaisesRegex(ValueError, "Cannot replace"):
