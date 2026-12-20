@@ -1,5 +1,6 @@
 """Exercise the real runner/IPC/state machine with simulated hardware only."""
 import argparse
+import json
 from pathlib import Path
 import tempfile
 import threading
@@ -29,17 +30,31 @@ class EndToEndTests(unittest.TestCase):
             semantic_calls = []
             detections = []
             camera_counter = [0]
+            selected_frame = []
+            preview_frames = []
 
             class Camera:
                 manifest = {'calibration_sha256': 'test', 'physical_accuracy_verified': False}
-                def __init__(self, path): pass
+                def __init__(self, path): self.stable_polls = 0
                 def start(self): return self
                 def latest(self):
                     camera_counter[0] += 1
                     return dict(frame_id=camera_counter[0], captured_at=time.monotonic(), arrays=dict(
-                        rgb=np.zeros((32, 32, 3), np.uint8), depth=np.full((32, 32), .3, np.float32),
+                        rgb=np.full((32, 32, 3), camera_counter[0] % 255, np.uint8),
+                        depth=np.full((32, 32), .3+camera_counter[0]*.0001, np.float32),
                         intrinsic=np.array([[100., 0, 16], [0, 100, 16], [0, 0, 1.]]),
-                        T_base_camera=np.eye(4)))
+                        T_base_camera=np.eye(4)),
+                        startup_stability=dict(ready=self.stable_polls >= 3, elapsed_seconds=2.1,
+                            frames_observed=35, window_frames=15, basis='image_and_depth_only'),
+                        sensor_metadata={'color': {'frame_number': camera_counter[0]},
+                                         'depth': {'frame_number': camera_counter[0]}})
+                def latest_stable(self):
+                    self.stable_polls += 1
+                    frame = self.latest()
+                    if self.stable_polls >= 3:
+                        selected_frame.append(frame)
+                        return frame
+                    return None
                 def close(self): pass
 
             class Robot:
@@ -93,6 +108,10 @@ class EndToEndTests(unittest.TestCase):
             def vision(op, payload, arrays):
                 if op == 'propose':
                     self.assertEqual(payload['config']['bounds_min'], args.bounds_min)
+                    self.assertEqual(payload['frame_id'], selected_frame[0]['frame_id'])
+                    self.assertEqual(payload['captured_at'], selected_frame[0]['captured_at'])
+                    for key, value in selected_frame[0]['arrays'].items():
+                        np.testing.assert_array_equal(arrays[key], value)
                     return dict(frame_id=payload['frame_id'], mask_members={'1': [7]},
                         candidates=[dict(id=7, world=goal[:3].tolist(), pixel_rc=[16, 16])]), dict(
                             numbered_rgb=arrays['rgb'], rgb=arrays['rgb'])
@@ -114,8 +133,22 @@ class EndToEndTests(unittest.TestCase):
                 with patch('cups.run.D405', Camera), patch('cups.run.CupPad', Pad), \
                      patch('cups.robot.Robot', Robot), patch('cups.kinematics.Validator', Validator), \
                      patch('cups.semantic.select_cups', side_effect=semantics), \
+                     patch.object(experiment, 'show', side_effect=lambda f, state=None: preview_frames.append(f['frame_id'])), \
                      patch.object(experiment, 'prepare', return_value=[grasp]):
                     frame = experiment.startup()
+                    self.assertIs(frame, selected_frame[0])
+                    self.assertGreater(frame['frame_id'], 1)
+                    self.assertTrue(any(i < frame['frame_id'] for i in preview_frames))
+                    recorded = json.loads((Path(directory)/'initial_frame.json').read_text())
+                    self.assertEqual(recorded['frame_id'], frame['frame_id'])
+                    self.assertEqual(recorded['captured_at'], frame['captured_at'])
+                    self.assertEqual(recorded['sensor_metadata'], frame['sensor_metadata'])
+                    with np.load(Path(directory)/'initial_rgbd.npz', allow_pickle=False) as saved:
+                        for key, value in frame['arrays'].items():
+                            np.testing.assert_array_equal(saved[key], value)
+                    from PIL import Image
+                    np.testing.assert_array_equal(np.asarray(Image.open(Path(directory)/'initial_rgb.png')),
+                                                  frame['arrays']['rgb'])
                     experiment.initialize(frame)
                     with self.assertRaises(KeyboardInterrupt):
                         experiment.loop()

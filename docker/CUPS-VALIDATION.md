@@ -2,6 +2,30 @@
 
 日期：2026-12-18。算法基线：`master-thesis-workspace@7f1d398d5dffbc2bec3932f290ef6993c5c8617e`。
 
+## 2026-12-20：初始化等待稳定 RGB-D
+
+修正启动时直接冻结首张图像的问题：预览持续更新，初始化等待至少 30 份不同的同步帧、
+至少 2 秒及连续 15 帧的亮度/深度覆盖稳定；有曝光/增益元数据时同时检查。
+保存实际采用的 `initial_rgb.png`、`initial_rgbd.npz` 和 `initial_frame.json`。
+等待 30 秒未达标时保存最后一帧诊断并停止，不提交视觉初始化。
+
+完整离线测试 **216 项通过，0 项跳过**（11.21 秒）：
+
+```bash
+PYTHONPATH="franka_stream:ReKepLab/ReKep:${PYTHONPATH:-}" python -m pytest -q -rs \
+  franka_stream/tests docker/tests \
+  camera_calibration/test_transform_points.py camera_calibration/test_eye_to_hand.py
+```
+
+使用现有 Python 3.12 测试环境，包含 RealSense SDK 和 Pinocchio。
+新增覆盖初始发白后稳定、缓慢漂移、曝光变化、无深度、可选元数据回退、
+重复 SDK 帧号、过期帧、超时诊断，以及预览和模型输入的时间关系。
+模拟完整流程验证保存的 PNG/NPZ 与实际提交给视觉 worker 的同帧数组完全一致。
+
+本轮未连接真实相机或机器人。D405 实际亮度、稳定阈值和采集耗时仍需在 station 验收；
+时间稳定不等于曝光质量、深度精度或标定精度已经验证。此次只改挂载的 Python 源码，
+station `git pull --ff-only` 后重启实验即可，无需重建镜像。
+
 ## 已完成的本地验证
 
 共 **193 项通过，0 项跳过**，范围包括新的抓杯模块、原 Franka 客户端相关回归、

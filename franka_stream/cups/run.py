@@ -130,6 +130,43 @@ class Experiment:
         pending = self.pool.submit(function, *args)
         return self.wait(lambda: pending.result() if pending.done() else None, status)
 
+    def save_camera_frame(self, frame, prefix):
+        """Keep the exact rectified RGB-D used for initialization/rejection."""
+        from PIL import Image
+        image_path = self.directory / f'{prefix}_rgb.png'
+        Image.fromarray(frame['arrays']['rgb']).save(image_path)
+        data_path = self.directory / f'{prefix}_rgbd.npz'
+        temporary = data_path.with_suffix('.part')
+        try:
+            with temporary.open('wb') as stream:
+                np.savez_compressed(stream, **frame['arrays'])
+            temporary.replace(data_path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        record = dict(frame_id=frame['frame_id'], captured_at=frame['captured_at'],
+                      calibration_sha256=self.camera.manifest['calibration_sha256'],
+                      startup_stability=frame['startup_stability'],
+                      sensor_metadata=frame['sensor_metadata'],
+                      rgb_file=image_path.name, rgbd_file=data_path.name)
+        atomic_json(self.directory / f'{prefix}_frame.json', record)
+        return record
+
+    def wait_for_camera(self):
+        try:
+            frame = self.wait(self.camera.latest_stable,
+                              'Waiting for stable D405 RGB-D; keep the scene stationary', timeout=30)
+        except TimeoutError as exc:
+            last = self.camera.latest()
+            record = self.save_camera_frame(last, 'camera_unstable') if last is not None else None
+            self.log('camera_not_stable', last_frame=record)
+            raise RuntimeError('D405 RGB-D did not stabilize within 30 seconds. '
+                               f'Last-frame diagnostics: {self.directory}; no vision initialization was submitted.') from exc
+        record = self.save_camera_frame(frame, 'initial')
+        self.log('camera_stable', **record)
+        print(f"D405 stable RGB-D: frame {frame['frame_id']}; "
+              f"initial image: {self.directory / 'initial_rgb.png'}", flush=True)
+        return frame
+
     def startup(self):
         from .robot import Robot
         from .kinematics import Validator
@@ -137,7 +174,7 @@ class Experiment:
         self.camera.start()
         self.pad = CupPad(self.args.device).__enter__()
         self.robot = Robot(live=self.args.live)
-        frame = self.wait(self.camera.latest, 'Waiting for D405 RGB-D', timeout=15)
+        frame = self.wait_for_camera()
         self.mapping = input_mapping(frame['arrays']['T_base_camera'])
         snapshot = self.robot.snapshot()
         self.validator = Validator(snapshot, self.bounds_min, self.bounds_max)
@@ -146,6 +183,7 @@ class Experiment:
         atomic_json(self.directory/'session.json', dict(baseline_commit=BASELINE_COMMIT, task='抓取杯子',
                     mode='check' if self.args.check else ('live' if self.args.live else 'preview'),
                     camera=self.camera.manifest, cups_fixed_per_attempt=True,
+                    initial_frame=frame_payload(frame), camera_startup=frame['startup_stability'],
                     bounds_min=self.bounds_min.tolist(), bounds_max=self.bounds_max.tolist(),
                     urdf_sha256=self.validator.urdf_sha256,
                     expected_model_manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),

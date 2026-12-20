@@ -1,4 +1,5 @@
 """One D405 owner, producing calibrated, rectified RGB-D snapshots."""
+from collections import deque
 import hashlib
 import json
 from pathlib import Path
@@ -6,6 +7,86 @@ import threading
 import time
 
 import numpy as np
+
+
+class StartupStability:
+    """Check temporal settling, not whether a scene is correctly exposed.
+
+    Observe captured frames in the camera thread, never UI polling calls. A
+    window range catches slow exposure drift that adjacent-frame tests miss.
+    """
+    def __init__(self):
+        self.minimum_frames = 30
+        self.minimum_seconds = 2.
+        self.window = deque(maxlen=15)
+        self.first_at = None
+        self.last_id = None
+        self.frames = 0
+
+    def observe(self, frame_id, captured_at, rgb, depth, sensor_metadata):
+        if self.last_id is not None and frame_id <= self.last_id:
+            raise ValueError('Camera stability requires new, increasing frame IDs')
+        self.last_id = frame_id
+        self.frames += 1
+        if self.first_at is None:
+            self.first_at = captured_at
+        # A fixed sampling grid keeps this inexpensive at 1280x720. Include
+        # channel means and brightness percentiles, not a brightness ceiling.
+        sample = rgb[::8, ::8].astype(np.float32)
+        means = sample.mean(axis=(0, 1))
+        brightness = sample.mean(axis=2)
+        features = np.r_[means, np.percentile(brightness, [10, 50, 90])]
+        valid_depth = float(np.mean(np.isfinite(depth) & (depth > 0)))
+        exposure = {f'{stream}.{name}': values[name]
+                    for stream, values in sensor_metadata.items()
+                    for name in ('actual_exposure', 'gain_level', 'auto_exposure') if name in values}
+        if (not valid_depth or (self.window and
+                (exposure.keys() != self.window[-1][2].keys()
+                 or captured_at - self.window[-1][3] > .5))):
+            self.window.clear()
+        if valid_depth:
+            self.window.append((features, valid_depth, exposure, captured_at))
+        image_range = (float(np.ptp(np.stack([x[0] for x in self.window]), axis=0).max())
+                       if self.window else None)
+        depth_range = float(np.ptp([x[1] for x in self.window])) if self.window else None
+        metadata_stable = True
+        for key in exposure:
+            values = np.array([x[2][key] for x in self.window], dtype=float)
+            if not len(values):
+                metadata_stable = False
+            elif key.endswith('.auto_exposure'):
+                metadata_stable &= bool(np.ptp(values) == 0)
+            else:
+                metadata_stable &= bool(np.ptp(values) <= max(1., abs(np.median(values))*.05))
+        elapsed = captured_at - self.first_at
+        ready = (self.frames >= self.minimum_frames and elapsed >= self.minimum_seconds
+                 and len(self.window) == self.window.maxlen and image_range <= 4.
+                 and depth_range <= .03 and metadata_stable)
+        return dict(ready=bool(ready), frames_observed=self.frames, elapsed_seconds=elapsed,
+                    window_frames=len(self.window), required_window_frames=self.window.maxlen,
+                    minimum_frames=self.minimum_frames, minimum_seconds=self.minimum_seconds,
+                    brightness_range=image_range, brightness_range_limit=4.,
+                    mean_rgb=means.tolist(), valid_depth_fraction=valid_depth,
+                    depth_fraction_range=depth_range, depth_fraction_range_limit=.03,
+                    metadata_fields=sorted(exposure), metadata_stable=bool(metadata_stable),
+                    metadata_relative_range_limit=.05,
+                    basis='image_depth_and_metadata' if exposure else 'image_and_depth_only')
+
+
+def sensor_metadata(frame):
+    """Read optional per-frame metadata without changing camera settings."""
+    import pyrealsense2 as rs
+    result = dict(frame_number=int(frame.get_frame_number()), timestamp_ms=float(frame.get_timestamp()))
+    for name in ('actual_exposure', 'gain_level', 'auto_exposure'):
+        key = getattr(rs.frame_metadata_value, name)
+        try:
+            if frame.supports_frame_metadata(key):
+                result[name] = int(frame.get_frame_metadata(key))
+        except RuntimeError:
+            # Metadata is not available on every host/backend; the temporal
+            # image/depth checks still apply and the saved record names them.
+            pass
+    return result
 
 
 def rectification_map(intrinsics):
@@ -119,6 +200,8 @@ class D405:
         import cv2
         try:
             sequence = 0
+            stability = StartupStability()
+            last_numbers = None
             while not self._stop.is_set():
                 frames = self._pipeline.wait_for_frames(1000)
                 color, depth = frames.get_color_frame(), frames.get_depth_frame()
@@ -128,6 +211,10 @@ class D405:
                     raise RuntimeError('D405 RGB and depth timestamp domains differ')
                 if abs(color.get_timestamp()-depth.get_timestamp()) > 20:
                     raise RuntimeError('D405 RGB/depth skew exceeds 20 ms')
+                numbers = (color.get_frame_number(), depth.get_frame_number())
+                if last_numbers is not None and any(n <= old for n, old in zip(numbers, last_numbers)):
+                    continue
+                last_numbers = numbers
                 captured_at = time.monotonic()
                 cloud = self._pointcloud.calculate(depth)
                 native = np.asanyarray(cloud.get_vertices()).view(np.float32).reshape(-1, 3)
@@ -141,7 +228,10 @@ class D405:
                 for a in arrays.values():
                     a.setflags(write=False)
                 sequence += 1
-                frame = dict(frame_id=sequence, captured_at=captured_at, arrays=arrays)
+                metadata = dict(color=sensor_metadata(color), depth=sensor_metadata(depth))
+                settled = stability.observe(sequence, captured_at, rgb, arrays['depth'], metadata)
+                frame = dict(frame_id=sequence, captured_at=captured_at, arrays=arrays,
+                             sensor_metadata=metadata, startup_stability=settled)
                 with self._lock:
                     self._latest = frame
         except Exception as exc:
@@ -154,6 +244,13 @@ class D405:
             if self._error is not None:
                 raise self._error
             return self._latest
+
+    def latest_stable(self):
+        frame = self.latest()
+        if (frame is not None and frame['startup_stability']['ready']
+                and time.monotonic() - frame['captured_at'] <= .5):
+            return frame
+        return None
 
     def close(self):
         self._stop.set()
