@@ -29,6 +29,13 @@
 #include <rclcpp/rclcpp.hpp>
 #include <ruckig/ruckig.hpp>
 
+#include "ruckig_failure_snapshot.hpp"
+#include "ruckig_policy.hpp"
+
+#ifndef FRANKA_STREAM_RUCKIG_VERSION
+#define FRANKA_STREAM_RUCKIG_VERSION "unknown"
+#endif
+
 namespace franka_stream {
 
 using CallbackReturn = rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn;
@@ -102,6 +109,10 @@ class CartesianStreamController : public controller_interface::ControllerInterfa
       input_.max_acceleration[i] = node->get_parameter(rot ? ang[1] : lin[1]).as_double();
       input_.max_jerk[i] = node->get_parameter(rot ? ang[2] : lin[2]).as_double();
     }
+    configure_ruckig_timing(input_);
+    RCLCPP_INFO(node->get_logger(),
+                "Ruckig build version=%s; synchronization=Time; duration_discretization=Discrete",
+                FRANKA_STREAM_RUCKIG_VERSION);
 
     // Same collision thresholds as the official Franka example controllers.
     auto client = node->create_client<franka_msgs::srv::SetFullCollisionBehavior>(
@@ -145,6 +156,11 @@ class CartesianStreamController : public controller_interface::ControllerInterfa
         });
     // Warnings are printed here, outside the real-time loop.
     log_timer_ = node->create_wall_timer(std::chrono::milliseconds(500), [this]() {
+      RuckigFailureSnapshot failure;
+      if (failure_mailbox_.take(failure)) {
+        const auto record = failure_json(failure, FRANKA_STREAM_RUCKIG_VERSION);
+        RCLCPP_ERROR(get_node()->get_logger(), "Ruckig failure input: %s", record.c_str());
+      }
       const int n = rejected_.exchange(0);
       if (n > 0) {
         RCLCPP_WARN(get_node()->get_logger(),
@@ -236,10 +252,16 @@ class CartesianStreamController : public controller_interface::ControllerInterfa
     otg_.delta_time = dt;
     const auto result = otg_.update(input_, output_);
     if (result < 0) {
+      // Fixed-size bounded copy only; JSON formatting runs in log_timer_, not update().
+      const bool captured = failure_mailbox_.capture(
+          input_, static_cast<int>(result), dt, t, target_age, now_s(), fresh,
+          {quat_.x(), quat_.y(), quat_.z(), quat_.w()},
+          {target_quat_.x(), target_quat_.y(), target_quat_.z(), target_quat_.w()});
       RCLCPP_ERROR(get_node()->get_logger(),
                    "Ruckig error: stopping; result=%d dt_s=%.9g robot_time_s=%.9g "
-                   "fresh=%d target_age_s=%.9g",
-                   static_cast<int>(result), dt, t, static_cast<int>(fresh), target_age);
+                   "fresh=%d target_age_s=%.9g input_snapshot_queued=%d",
+                   static_cast<int>(result), dt, t, static_cast<int>(fresh), target_age,
+                   static_cast<int>(captured));
       return controller_interface::return_type::ERROR;
     }
     for (size_t i = 0; i < 3; ++i) {
@@ -276,6 +298,7 @@ class CartesianStreamController : public controller_interface::ControllerInterfa
   ruckig::Ruckig<6> otg_{0.001};
   ruckig::InputParameter<6> input_;
   ruckig::OutputParameter<6> output_;
+  RuckigFailureMailbox failure_mailbox_;
 
   // Written by the subscription, read by update() under try_lock.
   std::mutex mutex_;

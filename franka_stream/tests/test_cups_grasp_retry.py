@@ -1,5 +1,7 @@
 """Retry boundaries: only candidate infeasibility is recoverable."""
 import argparse
+from contextlib import redirect_stdout
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -119,6 +121,21 @@ class GraspRetryTests(unittest.TestCase):
             self.assertEqual(self.experiment.attempt, 0)
         self.experiment.robot.send_pose.assert_not_called()
         self.experiment.robot.gripper_start.assert_not_called()
+
+    def test_successful_retry_announces_actual_ready_attempt_and_source_frame(self):
+        sample = self.experiment.sample
+        sample['frame']['arrays']['T_base_camera'] = np.eye(4)
+        output = io.StringIO()
+        with patch('cups.control.Controller'), redirect_stdout(output):
+            self.experiment.install_grasps(sample, [{'selected_index': 5}])
+        event = json.loads((Path(self.directory.name)/'events.jsonl').read_text().splitlines()[-1])
+        self.assertEqual(event['event'], 'candidates_ready')
+        self.assertEqual(event['attempt'], 1)
+        self.assertEqual(event['frame_id'], sample['frame']['frame_id'])
+        self.assertGreaterEqual(event['elapsed_s'], 0.)
+        self.assertIn('READY: feasible grasp set installed; attempt=1;', output.getvalue())
+        self.assertIn(f'frame={sample["frame"]["frame_id"]}; cups=1', output.getvalue())
+        self.experiment.robot.send_pose.assert_not_called()
 
     def test_cloud_infeasibility_waits_for_fresh_frame_and_can_be_cancelled(self):
         self.experiment.pad.read.side_effect = KeyboardInterrupt()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import importlib.util
 import ipaddress
 import json
 import math
@@ -351,6 +352,18 @@ def setup_cups(env, *, check=False):
     subprocess.run(command, env=env, check=True)
 
 
+def capture_cups_controller_logs(session, env, phase):
+    """Optional host-side evidence; collection must not replace the experiment result."""
+    try:
+        spec = importlib.util.spec_from_file_location('cups_diagnostics', HERE / 'cups_diagnostics.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.capture(session, env, phase)
+    except Exception as exc:
+        print(f'[daniel-cups] M70q {phase} diagnostics unavailable: {exc}', flush=True)
+        return None
+
+
 def run_cups(args, env):
     """Own this session's containers, while keeping ROS and GPU processes separate."""
     stick_speed = float(getattr(args, 'stick_speed', .03))
@@ -380,8 +393,11 @@ def run_cups(args, env):
     processes = []
     logs = []
     runtime = None
+    outcome = None
     print(f'[daniel-cups] {"LIVE (direct stick; A confirms capture; LB not required)" if args.live else "CHECK" if args.check else "PREVIEW"}; joystick target progression={stick_speed:g} m/s; logs: {session}', flush=True)
     try:
+        if args.live:
+            capture_cups_controller_logs(session, env, 'baseline')
         for service in ('vision', 'grasp'):
             name = f'daniel-cups-{token}-{service}'
             names.append(name)
@@ -414,7 +430,8 @@ def run_cups(args, env):
         processes.append(runtime)
         while True:
             try:
-                return runtime.wait(timeout=.25)
+                outcome = runtime.wait(timeout=.25)
+                return outcome
             except subprocess.TimeoutExpired:
                 # Runtime publishes this only after closing the robot and devices.
                 # Workers may observe it before the runtime process has fully exited.
@@ -424,6 +441,7 @@ def run_cups(args, env):
                     if worker.poll() is not None:
                         raise ValueError(f'{service} worker exited; see {session / (service + ".container.log")}')
     except KeyboardInterrupt:
+        outcome = 130
         return 130
     finally:
         # Stop only containers created by this invocation, even after partial startup.
@@ -451,6 +469,10 @@ def run_cups(args, env):
                 pass
         for log in logs:
             log.close()
+        # Only after all session containers are stopped: SSH cannot stall control.
+        # An ordinary user interrupt is not reported as a controller failure.
+        if args.live and (outcome not in (0, 130) or (session / 'fault.json').exists()):
+            capture_cups_controller_logs(session, env, 'failure')
 
 
 def validate_build_inputs(services) -> None:

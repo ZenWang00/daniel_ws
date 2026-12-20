@@ -65,6 +65,11 @@ def usable_observation(sample):
 
 class Experiment:
     def __init__(self, args):
+        self.started_at = time.monotonic()
+        self.loop_started_at = None
+        self.first_target_published_at = None
+        self.runtime_location = 'startup'
+        self.last_announced_phase = None
         self.args = args
         self.stick_speed = validate_stick_speed(getattr(args, 'stick_speed', DEFAULT_STICK_SPEED))
         self.directory = Path(args.session)
@@ -105,6 +110,13 @@ class Experiment:
         self.events.write(json.dumps(dict(time=time.monotonic(), event=event, **fields),
                                      default=numeric, allow_nan=False)+'\n')
 
+    def announce(self, message, *, event=None, **fields):
+        """Print bounded milestones, never individual input or target samples."""
+        elapsed = max(0., time.monotonic() - self.started_at)
+        print(f'[daniel-cups +{elapsed:.2f}s] {message}', flush=True)
+        if event is not None:
+            self.log(event, elapsed_s=elapsed, **fields)
+
     def show(self, frame, state=None):
         import cv2
         if self.args.headless or time.monotonic()-self.last_render < 1/15:
@@ -123,16 +135,21 @@ class Experiment:
 
     def wait(self, poll, status, timeout=240):
         self.status = status
-        print(status, flush=True)
+        self.runtime_location = 'wait'
+        self.announce(status)
         deadline = time.monotonic()+timeout
         while True:
             if self.args.live and self.robot is not None:
+                self.runtime_location = 'wait/check_controller'
                 self.robot.check_controller()
+            self.runtime_location = 'wait/poll_worker'
             result = poll()
             if result is not None:
+                self.runtime_location = 'after_wait'
                 return result
             if time.monotonic() > deadline:
                 raise TimeoutError(status)
+            self.runtime_location = 'wait/read_devices'
             state = self.pad.read() if self.pad is not None else None
             frame = self.camera.latest() if self.camera is not None else None
             if frame is not None:
@@ -351,7 +368,12 @@ class Experiment:
         atomic_json(self.directory/f'attempt-{self.attempt}.json', dict(frame_id=sample['frame']['frame_id'],
                     captured_at=sample['frame']['captured_at'], ids=self.ids, weights=self.weights, grasps=grasps))
         self.status = 'Ready: center stick once, then move directly; A within 5 cm of selected grasp; LB unused'
-        self.log('candidates_ready', attempt=self.attempt, frame_id=sample['frame']['frame_id'])
+        frame_id = sample['frame']['frame_id']
+        self.announce(f'READY: feasible grasp set installed; attempt={self.attempt}; '
+                      f'grasp_generation={self.detection_count}; frame={frame_id}; cups={len(grasps)}. '
+                      'Center stick once; A confirms capture.',
+                      event='candidates_ready', attempt=self.attempt,
+                      grasp_generation=self.detection_count, frame_id=frame_id)
 
     def schedule_grasp_retry(self, sample, error, stage):
         """Only a missing feasible set is recoverable; infrastructure errors propagate."""
@@ -490,6 +512,11 @@ class Experiment:
         return response
 
     def loop(self):
+        self.loop_started_at = time.monotonic()
+        self.runtime_location = 'control_loop'
+        self.announce('LIVE control loop entered; first pose publication pending.' if self.args.live else
+                      'PREVIEW control loop entered; robot output disabled.',
+                      event='control_loop_started', live=self.args.live)
         pending_frame = None
         detection_sample = selection_future = None
         period = .02
@@ -541,7 +568,13 @@ class Experiment:
                 self.control_trace.update(location='publish_target')
                 self.control_trace.target_attempt(pose, time.monotonic())
                 self.robot.send_pose(pose)
-                self.control_trace.target_published(time.monotonic())
+                published_at = time.monotonic()
+                self.control_trace.target_published(published_at)
+                if self.first_target_published_at is None:
+                    self.first_target_published_at = published_at
+                    self.announce('First pose publication returned; robot execution is not confirmed by this message.',
+                                  event='first_target_published', phase=self.result['phase'],
+                                  publication_semantics='publisher_returned_only; not_robot_acceptance_or_execution')
                 if command:
                     self.control_trace.update(location='gripper_command', gripper_submitted=False)
                     if command['kind'] == 'cancel':
@@ -561,6 +594,9 @@ class Experiment:
                 self.log('state', phase=self.result['phase'], transition=self.result.get('event'),
                          error=self.result.get('error'), selected=self.result['selected'])
                 self.last_logged = event_key
+            if self.last_announced_phase != self.result['phase']:
+                self.announce(f'Phase: {self.last_announced_phase or "preparing"} -> {self.result["phase"]}')
+                self.last_announced_phase = self.result['phase']
             self.status = self.result.get('error') or self.result['phase']
             if self.result['phase'] == 'held_unverified':
                 self.status = 'Gripper reports completion; intended cup identity is unverified'
@@ -615,10 +651,40 @@ class Experiment:
         try:
             report = self.control_trace.failure(error, now, wall_time)
             report.update(live=self.args.live, status=self.status, baseline_commit=BASELINE_COMMIT,
-                          stick_speed_m_s=self.stick_speed)
+                          stick_speed_m_s=self.stick_speed,
+                          grasp_generation=self.detection_count,
+                          elapsed_s=max(0., now-self.started_at),
+                          execution_stage='initialization' if self.loop_started_at is None else 'control_loop',
+                          control_loop_elapsed_s=(None if self.loop_started_at is None else
+                                                  max(0., now-self.loop_started_at)),
+                          since_first_target_publish_s=(None if self.first_target_published_at is None else
+                                                        max(0., now-self.first_target_published_at)))
+            last_tick = report['history'][-1] if report['history'] else {}
+            report['failure_phase'] = last_tick.get('phase') or getattr(self.controller, 'phase', None)
+            report['failure_location'] = last_tick.get('location', self.runtime_location)
+            output = ('no pose publications returned' if report['target_publish_count'] == 0 else
+                      'publication returns only; robot execution is not confirmed')
+            since_publication = report['since_first_target_publish_s']
+            since_publication = 'not_started' if since_publication is None else f'{since_publication:.3f}'
+            print(f'[daniel-cups +{report["elapsed_s"]:.2f}s] STOP: '
+                  f'stage={report["execution_stage"]}; phase={report["failure_phase"]}; '
+                  f'location={report["failure_location"]}; '
+                  f'status={report["status"]}; '
+                  f'targets_attempted={report["target_attempt_count"]}; '
+                  f'targets_published={report["target_publish_count"]} ({output}); '
+                  f'since_first_publication_s={since_publication}',
+                  file=sys.stderr, flush=True)
+            if report['controller_error'] is not None:
+                print(f'Controller failure: {report["controller_error"]}', file=sys.stderr, flush=True)
+            exact = report['robot_snapshot']
+            if exact is not None:
+                print(f'Robot guard sample: age_s={exact.get("age")}; mode={exact.get("robot_mode")}; '
+                      f'errors={exact.get("errors")}', file=sys.stderr, flush=True)
             atomic_json(self.directory/'fault.json', report)
             self.log('error', error=f'{type(error).__name__}: {error}', fault_file='fault.json',
                      failure_time=now, failure_wall_time=wall_time,
+                     elapsed_s=report['elapsed_s'], execution_stage=report['execution_stage'],
+                     failure_phase=report['failure_phase'], failure_location=report['failure_location'],
                      target_attempt_count=report['target_attempt_count'],
                      target_publish_count=report['target_publish_count'])
             print(f'Failure diagnostics: {self.directory / "fault.json"}', file=sys.stderr, flush=True)

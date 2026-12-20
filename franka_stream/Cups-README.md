@@ -243,15 +243,34 @@ FR3 校验检查实际工具变换、工作空间及两端 IK；它不宣称证�
 
 ## M70q 控制器停用与日志更新
 
+终端为准备阶段显示运行秒数；成功安装候选后输出 `READY`（含本次推理编号和帧号），
+进入控制循环和第一次发布目标时分别输出提示。第一次发布返回只表示本地发布调用成功，
+不表示机械臂已经执行。故障时 `STOP` 给出初始化/控制循环、阶段、发生位置、目标发布次数，
+以及距第一次发布的时间；同样的信息保存于 `fault.json`。
+
 先退出所有 cups/手柄运动客户端，再处理 M70q。`franka.sh start` 会激活当前位置保持控制，
 并非只读查询。故障后先保存 M70q 的 `ros2_control_node_*.log`；在 Desk 查看并处理实际错误，
 确认 FCI 可用后再重新启动。单纯关闭 Desk 浏览器或拉取 station 代码不会激活已停用的控制器。
 
 若日志出现 `Ruckig error: stopping`，它表示轨迹生成器返回错误并导致控制器停用。
-新的同一条日志增加 `result`（原始错误码）、`dt_s`（使用的控制步长）、`robot_time_s`、
-`fresh` 和 `target_age_s`；尚未收到目标时 `target_age_s=-1`。这些字段不改变轨迹、限制或错误处理。
+短日志包含 `result`（原始错误码）、`dt_s`（使用的控制步长）、`robot_time_s`、
+`fresh` 和 `target_age_s`；尚未收到目标时 `target_age_s=-1`。
+`result=-111` 是 Ruckig 同步计算失败，不能直接解释为 Franka 关节保护或网络断开。
+控制器现在用 `DurationDiscretization::Discrete` 将轨迹完成时间对齐控制周期，
+处理已离线复现的接近静止时同步计算数值失败；保留 `Time` 同步和原 v/a/j 限制。
+启动日志应出现 `synchronization=Time; duration_discretization=Discrete` 及编译时 Ruckig 版本。
+若再次计算失败，控制器仍停止；另由非实时日志回调保存 `Ruckig failure input` JSON，
+包含完整数值输入、限制、模式、版本和采样时间，用于复现。未证明这能消除所有运动故障。
+
+LIVE 宿主启动器在运行前通过只读 SSH 保存 `m70q-baseline.json`，记录进程与日志文件身份/偏移；
+实验失败并完成容器清理后，保存 `m70q-failure.json` 和 `m70q-controller.log`。
+使用现有 SSH 密钥或 `franka.sh` 的连接复用，不交互询问密码，不把 SSH 凭据挂入容器。
+单次收集最多等待 5 秒；连接失败只记录不可用，不改变实验结果。PREVIEW/`--check` 不收集。
+日志可能包含运行前上下文，文件元数据会区分原日志、新日志、替换/截断与身份不明；
+终端对原日志只显示本次追加的错误。保留整个 session 以便同时检查客户端和 M70q 证据。
+
 M70q 使用编译后的控制器，station 的 `git pull` 只更新源码，不会更新已安装的 `.so`。
-若采用仓库管理的 M70q `franka_stream_ws`，部署这条日志需要以下步骤：
+若采用仓库管理的 M70q `franka_stream_ws`，部署控制器更新需要以下步骤：
 
 ```bash
 cd /home/marcomaccarini/shared/daniel_ws

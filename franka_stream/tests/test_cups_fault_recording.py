@@ -1,5 +1,7 @@
 """Fault evidence from the actual runner, with no ROS or physical devices."""
 import argparse
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -138,6 +140,60 @@ class FaultRecordingTests(unittest.TestCase):
         self.assertEqual(report['history'], [])
         self.assertEqual(report['target_publish_count'], 0)
         self.assertIsNone(report['robot_snapshot'])
+
+    def test_initialization_stop_reports_wait_stage_and_no_publications(self):
+        self.experiment.started_at = 10.
+        self.experiment.controller = None
+        self.experiment.robot.check_controller.side_effect = ControllerStatusError('controller inactive')
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err), patch('cups.run.time.monotonic', return_value=12.):
+            with self.assertRaises(ControllerStatusError) as caught:
+                self.experiment.wait(Mock(), 'Checking FR3 endpoint IK')
+            self.experiment.remember_failure(caught.exception)
+            report = self.report()
+        self.assertEqual(report['elapsed_s'], 2.)
+        self.assertEqual(report['execution_stage'], 'initialization')
+        self.assertEqual(report['failure_location'], 'wait/check_controller')
+        self.assertIsNone(report['failure_phase'])
+        self.assertIsNone(report['since_first_target_publish_s'])
+        self.assertIn('+2.00s', out.getvalue())
+        self.assertIn('status=Checking FR3 endpoint IK', err.getvalue())
+        self.assertIn('targets_published=0 (no pose publications returned)', err.getvalue())
+        self.assertIn('Controller failure: controller inactive', err.getvalue())
+
+    def test_loop_milestones_are_once_and_do_not_claim_physical_execution(self):
+        self.experiment.pad.read.side_effect = [self.state, self.state, self.state, OSError('input ended')]
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            self.fail_loop(OSError)
+            report = self.report()
+        self.assertEqual(report['execution_stage'], 'control_loop')
+        self.assertEqual(report['failure_location'], 'read_input')
+        self.assertEqual(report['target_publish_count'], 3)
+        self.assertGreaterEqual(report['control_loop_elapsed_s'], report['since_first_target_publish_s'])
+        self.assertEqual(out.getvalue().count('LIVE control loop entered'), 1)
+        self.assertEqual(out.getvalue().count('First pose publication returned'), 1)
+        self.assertEqual(out.getvalue().count('Phase: preparing -> approach'), 1)
+        self.assertIn('robot execution is not confirmed', out.getvalue())
+        self.assertIn('targets_published=3', err.getvalue())
+        events = [json.loads(line) for line in (Path(self.temp.name)/'events.jsonl').read_text().splitlines()]
+        first = next(e for e in events if e['event'] == 'first_target_published')
+        self.assertEqual(first['publication_semantics'], report['publication_semantics'])
+
+    def test_stop_keeps_exact_guard_errors_separate_from_controller_status(self):
+        exact = dict(self.snapshot, errors=['cartesian_motion_generator_joint_velocity_discontinuity'])
+        self.experiment.robot.send_pose.side_effect = RobotStateError(exact, ('robot_errors',))
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.fail_loop(RobotStateError)
+            report = self.report()
+        self.assertEqual(report['target_attempt_count'], 1)
+        self.assertEqual(report['target_publish_count'], 0)
+        self.assertIsNone(report['controller_error'])
+        self.assertIsNone(report['since_first_target_publish_s'])
+        self.assertIn('Robot guard sample:', err.getvalue())
+        self.assertIn('cartesian_motion_generator_joint_velocity_discontinuity', err.getvalue())
+        self.assertNotIn('Controller failure:', err.getvalue())
 
     def test_cleanup_and_diagnostic_write_failure_do_not_skip_other_cleanup(self):
         self.experiment.remember_failure(RuntimeError('original failure'))

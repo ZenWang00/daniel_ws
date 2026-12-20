@@ -24,10 +24,11 @@ models = module('setup_cups_models')
 
 
 class Process:
-    def __init__(self, runtime=False, fail_worker=False, on_first_wait=None):
+    def __init__(self, runtime=False, fail_worker=False, on_first_wait=None, runtime_result=0):
         self.runtime, self.fail_worker = runtime, fail_worker
         self.waits = 0
         self.on_first_wait = on_first_wait
+        self.runtime_result = runtime_result
 
     def wait(self, timeout=None):
         self.waits += 1
@@ -35,14 +36,15 @@ class Process:
             if self.on_first_wait is not None:
                 self.on_first_wait()
             raise subprocess.TimeoutExpired('runtime', timeout)
-        return 0
+        return self.runtime_result if self.runtime else 0
 
     def poll(self):
         return 7 if self.fail_worker and not self.runtime else None
 
 
 class CupsLauncherTests(unittest.TestCase):
-    def launch(self, root, options=(), *, fail_worker=False, orderly_stop=False, output=None):
+    def launch(self, root, options=(), *, fail_worker=False, orderly_stop=False, output=None,
+               runtime_result=0, capture_hook=None):
         (root / 'calibration.json').write_text('{}')
         (root / '.env.cups').write_text('OPENAI_API_KEY=private-value\n')
         commands, prefixes = [], []
@@ -55,7 +57,7 @@ class CupsLauncherTests(unittest.TestCase):
                 session = next((root / 'tmp/cups').glob('session-*'))
                 (session / 'stop').touch()
             return Process('cups.run' in command, fail_worker,
-                           stop_marker if orderly_stop else None)
+                           stop_marker if orderly_stop else None, runtime_result)
 
         def prefix(environment, devices=False, gui=False):
             prefixes.append((devices, gui))
@@ -69,6 +71,8 @@ class CupsLauncherTests(unittest.TestCase):
             stack.enter_context(patch.object(station, 'compose_prefix', side_effect=prefix))
             prepare = stack.enter_context(patch.object(station, 'setup_cups'))
             cleanup = stack.enter_context(patch.object(station.subprocess, 'run'))
+            stack.enter_context(patch.object(station, 'capture_cups_controller_logs',
+                                            side_effect=capture_hook))
             stack.enter_context(patch.object(station.subprocess, 'Popen', side_effect=process))
             stack.enter_context(patch('sys.stdout', output if output is not None else io.StringIO()))
             error = stack.enter_context(patch('sys.stderr', new_callable=io.StringIO))
@@ -187,6 +191,34 @@ class CupsLauncherTests(unittest.TestCase):
         with patch('sys.stderr', io.StringIO()), self.assertRaises(SystemExit) as result:
             station.main(['cups', '--calibration', 'x.json', '--live', '--check'])
         self.assertEqual(result.exception.code, 2)
+
+    def test_live_failure_collects_after_all_container_cleanup(self):
+        phases = []
+        with tempfile.TemporaryDirectory() as folder:
+            def collect(session, env, phase):
+                phases.append(phase)
+                if phase == 'baseline':
+                    self.assertFalse(list(session.glob('*.container.log')))
+                else:
+                    # Popen is mocked; the launcher must already have requested
+                    # every stop and removal before the blocking SSH collector.
+                    calls = station.subprocess.run.call_args_list
+                    self.assertEqual(sum(c.args[0][1] == 'stop' for c in calls), 3)
+                    self.assertEqual(sum(c.args[0][1] == 'rm' for c in calls), 3)
+            result, _, _, _, _, _ = self.launch(
+                Path(folder), ['--live'], runtime_result=1, capture_hook=collect)
+        self.assertEqual(result, 1)
+        self.assertEqual(phases, ['baseline', 'failure'])
+
+    def test_success_live_collects_baseline_only_and_preview_check_never_ssh(self):
+        for options, expected in ((['--live'], ['baseline']), ([], []), (['--check'], [])):
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as folder:
+                phases = []
+                result, _, _, _, _, _ = self.launch(
+                    Path(folder), options,
+                    capture_hook=lambda session, env, phase: phases.append(phase))
+                self.assertEqual(result, 0)
+                self.assertEqual(phases, expected)
 
 
 class ModelAssetTests(unittest.TestCase):
