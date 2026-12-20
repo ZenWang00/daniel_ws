@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cups.robot import Robot, GripperHandle, RobotStateError, check_robot_state
+from cups.robot import Robot, GripperHandle, RobotStateError, ControllerStatusError, check_robot_state
 
 
 class Future:
@@ -28,6 +28,17 @@ class Goal:
         return Future(NS(return_code=0), True)
 
 
+class CachedStatus:
+    def __init__(self, error=None):
+        self.error, self.checks = error, 0
+    def check(self):
+        self.checks += 1
+        if self.error:
+            raise RuntimeError(self.error)
+        return {'state': 'active', 'age_s': .01}
+    def close(self): pass
+
+
 def bare_robot():
     r = Robot.__new__(Robot)
     r.live = True
@@ -40,6 +51,7 @@ def bare_robot():
     r._stop_client = NS(service_is_ready=lambda: True,
                         call_async=lambda request: Future(NS(success=True), True))
     r._trigger_type = NS(Request=lambda: None)
+    r._controller_status = CachedStatus()
     return r
 
 
@@ -86,6 +98,68 @@ def test_direct_cup_input_cannot_publish_through_robot_state_faults(changed):
     with pytest.raises(RuntimeError, match='Robot state is stale or the controller is not ready'):
         r.send_pose(state['pose'])
     assert published == []
+    assert r._controller_status.checks == 0
+
+
+@pytest.mark.parametrize('mode', [1, 2])
+@pytest.mark.parametrize('error', [
+    'Controller cartesian_stream_controller is inactive; target output stopped',
+    'Controller status unavailable for cartesian_stream_controller',
+    'Controller status expired for cartesian_stream_controller: last query 1.01 s ago',
+])
+def test_controller_failure_rejects_pose_and_new_gripper_commands_with_healthy_robot(mode, error):
+    r = bare_robot()
+    msg = state_message(); msg.robot_mode = mode
+    r._on_state(msg)
+    state = r.snapshot()
+    r.snapshot = lambda: state
+    r._active = None
+    published, goals = [], []
+    r._publisher = NS(publish=published.append)
+    r._clients = {kind: NS(server_is_ready=lambda: True, send_goal_async=goals.append)
+                  for kind in ('open', 'grasp')}
+    r._controller_status.error = error
+    operations = [lambda: r.send_pose(state['pose']),
+                  lambda: r.gripper_start('open', .08),
+                  lambda: r.gripper_start('grasp', .03)]
+    for operation in operations:
+        with pytest.raises(ControllerStatusError) as caught:
+            operation()
+        assert str(caught.value) == error
+        assert caught.value.controller_error == error
+        assert not hasattr(caught.value, 'reasons')
+        assert caught.value.robot_snapshot['robot_mode'] == mode
+        assert caught.value.robot_snapshot['errors'] == []
+    state['pose'][0] = 99.
+    assert caught.value.robot_snapshot['pose'][0] == .4
+    assert not published and not goals
+
+
+def test_controller_check_does_not_invent_an_exact_robot_sample_or_query_service():
+    r = bare_robot()
+    r.snapshot = lambda: pytest.fail('Controller check re-read a different robot sample')
+    assert r.check_controller() == {'state': 'active', 'age_s': .01}
+    r._controller_status.error = 'Controller status unavailable'
+    with pytest.raises(ControllerStatusError) as caught:
+        r.check_controller()
+    assert caught.value.robot_snapshot is None
+    r._controller_status = None
+    with pytest.raises(ControllerStatusError, match='unavailable'):
+        r.check_controller()
+
+
+def test_active_controller_preserves_pose_publication():
+    r = bare_robot()
+    r._on_state(state_message())
+    published = []
+    r._publisher = NS(publish=published.append)
+    r._pose_type = stamped
+    r.node = NS(get_clock=lambda: NS(now=lambda: NS(to_msg=lambda: 'stamp')))
+    pose = r.snapshot()['pose']; pose[0] += .01
+    r.send_pose(pose)
+    assert len(published) == 1
+    assert published[0].pose.position.x == pytest.approx(.41)
+    assert r._controller_status.checks == 1
 
 
 def test_guard_reports_all_reasons_and_retains_the_rejected_sample():
@@ -186,6 +260,7 @@ def test_invalid_optional_diagnostics_do_not_discard_valid_robot_state():
 
 def test_cancel_before_goal_ack_is_latched_and_waits_for_result():
     r = bare_robot()
+    r._controller_status.error = 'Controller cartesian_stream_controller is inactive'
     send = Future()
     h = GripperHandle("grasp", 100., send)
     r.gripper_cancel(h)
@@ -197,6 +272,7 @@ def test_cancel_before_goal_ack_is_latched_and_waits_for_result():
     goal.result.value = NS(status=5, result=NS(success=False,error="")); goal.result.finished = True
     assert r.gripper_poll(h)["status"] == "cancelled"
     assert goal.cancels == 1
+    assert r._controller_status.checks == 0
 
 
 def test_result_distinguishes_device_failure_error_rejection_and_success():
@@ -253,11 +329,92 @@ def test_preview_constructor_creates_only_subscriptions(monkeypatch, owns_contex
     robot = Robot(live=False)
     try:
         assert len(calls) == 2
+        assert robot._controller_status is None
+        assert robot.check_controller() is None
         assert init_options == ([{"signal_handler_options":no_signals}] if owns_context else [])
         with pytest.raises(RuntimeError, match="Preview"): robot.send_pose(np.zeros(7))
         with pytest.raises(RuntimeError, match="Preview"): robot.gripper_start("grasp", .03)
     finally:
         robot.close()
+
+
+@pytest.mark.parametrize('controller_state', ['active', 'inactive', 'unavailable'])
+def test_live_constructor_confirms_controller_and_cleans_failed_startup(monkeypatch, controller_state):
+    from concurrent.futures import Future as DoneFuture
+    from controller_status import ControllerStatus
+
+    calls, requests = [], []
+    spin_started = threading.Event()
+    state_received = []
+
+    class Node:
+        def create_subscription(self, typ, topic, callback, qos):
+            if topic.endswith('/robot_state'):
+                callback(state_message())
+                state_received.append(True)
+        def create_publisher(self, *args):
+            return NS(publish=lambda msg: pytest.fail('Constructor published a target'))
+        def create_client(self, typ, name):
+            calls.append(('client', name))
+            if name == '/franka_gripper/stop':
+                return NS(service_is_ready=lambda: False)
+            assert name == '/controller_manager/list_controllers'
+            def query(request):
+                requests.append(request)
+                future = DoneFuture()
+                future.set_result(NS(controller=[NS(name='cartesian_stream_controller',
+                                                     state=controller_state)]))
+                return future
+            return NS(service_is_ready=lambda: controller_state != 'unavailable', call_async=query)
+        def create_timer(self, period, callback):
+            assert state_received and spin_started.wait(.5)
+            calls.append('timer_created')
+            return NS(cancel=lambda: calls.append('timer_cancelled'))
+        def destroy_timer(self, timer): calls.append('timer_destroyed')
+        def destroy_client(self, client): calls.append('watcher_client_destroyed')
+        def destroy_node(self): calls.append('node_destroyed')
+
+    class Executor:
+        def add_node(self, node): pass
+        def spin(self): spin_started.set()
+        def shutdown(self, timeout_sec): calls.append('executor_shutdown')
+
+    rclpy = ModuleType('rclpy')
+    rclpy.ok = lambda: False
+    rclpy.init = lambda **kwargs: None
+    rclpy.create_node = lambda name: Node()
+    rclpy.try_shutdown = lambda: calls.append('context_shutdown')
+    modules = {
+        'rclpy': rclpy, 'rclpy.executors': NS(SingleThreadedExecutor=Executor),
+        'rclpy.qos': NS(qos_profile_sensor_data=object()),
+        'rclpy.signals': NS(SignalHandlerOptions=NS(NO=object())),
+        'rclpy.action': NS(ActionClient=lambda *args: NS()),
+        'franka_msgs': ModuleType('franka_msgs'), 'franka_msgs.msg': NS(FrankaRobotState=object),
+        'franka_msgs.action': NS(Grasp=object, Move=object),
+        'sensor_msgs': ModuleType('sensor_msgs'), 'sensor_msgs.msg': NS(JointState=object),
+        'geometry_msgs': ModuleType('geometry_msgs'), 'geometry_msgs.msg': NS(PoseStamped=object),
+        'std_srvs': ModuleType('std_srvs'), 'std_srvs.srv': NS(Trigger=object),
+        'controller_manager_msgs': ModuleType('controller_manager_msgs'),
+        'controller_manager_msgs.srv': NS(ListControllers=NS(Request=lambda: object())),
+        'controller_status': NS(ControllerStatus=lambda node: ControllerStatus(node, startup_timeout=.02)),
+    }
+    for name, module in modules.items(): monkeypatch.setitem(sys.modules, name, module)
+    if controller_state == 'active':
+        robot = Robot(live=True)
+        try:
+            assert robot.check_controller()['state'] == 'active'
+            assert len(requests) == 1
+        finally:
+            robot.close()
+        assert calls.index('executor_shutdown') < calls.index('timer_cancelled')
+    else:
+        with pytest.raises(ControllerStatusError, match=controller_state) as caught:
+            Robot(live=True)
+        assert caught.value.robot_snapshot is None
+    assert calls.count('timer_destroyed') == 1
+    assert calls.count('watcher_client_destroyed') == 1
+    assert calls.count('executor_shutdown') == 1
+    assert calls[-2:] == ['node_destroyed', 'context_shutdown']
 
 
 def test_read_only_interface_check_requires_fresh_width_and_advertised_endpoints(monkeypatch):
@@ -300,6 +457,7 @@ def test_close_cancels_with_ros_alive_and_cleans_up_even_on_transport_error(canc
     robot._rclpy = NS(try_shutdown=lambda:calls.append("context_shutdown"))
     robot._executor = NS(shutdown=lambda **kwargs:calls.append("executor_shutdown"))
     robot._thread = NS(join=lambda **kwargs:calls.append("join"))
+    robot._controller_status.close = lambda:calls.append('watcher_close')
     robot.node = NS(destroy_node=lambda:calls.append("node_destroy"))
     robot._request_stop = lambda:calls.append("stop")
     def cancel(handle):
@@ -313,4 +471,4 @@ def test_close_cancels_with_ros_alive_and_cleans_up_even_on_transport_error(canc
         with pytest.raises(RuntimeError,match="transport failed"): robot.close()
     else:
         robot.close()
-    assert calls == ["cancel"] + (["stop"] if cancel_fails else []) + ["executor_shutdown","join","node_destroy","context_shutdown"]
+    assert calls == ["cancel"] + (["stop"] if cancel_fails else []) + ["executor_shutdown","join","watcher_close","node_destroy","context_shutdown"]

@@ -79,6 +79,9 @@ class EndToEndTests(unittest.TestCase):
                     return dict(pose=self.pose.copy(), q=np.zeros(7), F_T_EE=np.eye(4),
                                 frame='fr3_link0', age=0., width=.08, width_age=0.)
                 def interfaces(self): return dict(ready=True)
+                def check_controller(self, state=None):
+                    assert self.live
+                    return dict(state='active', age_s=.01)
                 def send_pose(self, value):
                     assert self.live
                     self.commands.append(value.copy()); self.pose = value.copy()
@@ -252,6 +255,7 @@ class EndToEndTests(unittest.TestCase):
                     self.assertFalse(session['requires_lb'])
                     self.assertEqual(session['input_policy'], 'neutral_stick_then_direct_a_confirm_v1')
                     self.assertEqual(session['stick_speed_m_s'], stick_speed)
+                    self.assertEqual(session['controller_health'], dict(state='active', age_s=.01) if live else None)
                     recorded = json.loads((Path(directory)/'initial_frame.json').read_text())
                     self.assertEqual(recorded['frame_id'], frame['frame_id'])
                     self.assertEqual(recorded['captured_at'], frame['captured_at'])

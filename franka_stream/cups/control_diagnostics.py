@@ -85,6 +85,7 @@ class ControlTrace:
             robot_snapshot=deepcopy(exact),
             robot_snapshot_source='exception.robot_snapshot' if exact is not None else None,
             robot_state_reasons=deepcopy(getattr(error, 'reasons', ())),
+            controller_error=getattr(error, 'controller_error', None),
             latest_loop_snapshot=deepcopy(self._latest_loop_snapshot),
             latest_loop_snapshot_source=(
                 'control_loop.update(robot_snapshot)' if self._latest_loop_snapshot is not None else None),

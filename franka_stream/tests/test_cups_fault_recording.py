@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from cups.robot import RobotStateError
+from cups.robot import RobotStateError, ControllerStatusError
 from cups.run import Experiment, main
 
 
@@ -29,6 +29,7 @@ class FaultRecordingTests(unittest.TestCase):
                           enabled=True, a_pressed=False, lb=False, reset=False)
         self.experiment.pad = Mock(read=Mock(return_value=self.state))
         self.experiment.robot = Mock(snapshot=Mock(return_value=self.snapshot))
+        self.experiment.robot.check_controller.return_value = dict(state='active', age_s=.01)
         self.experiment.camera = Mock()
         # Future sample avoids invoking tracking in these focused tests.
         frame = dict(frame_id=1, captured_at=float('inf'))
@@ -95,7 +96,32 @@ class FaultRecordingTests(unittest.TestCase):
         self.experiment.controller.step.assert_called_once()
         self.experiment.robot.send_pose.assert_not_called()
         self.experiment.robot.gripper_start.assert_not_called()
+        self.experiment.robot.check_controller.assert_not_called()
         self.assertEqual(self.report()['target_publish_count'], 0)
+
+    def test_inactive_controller_stops_before_intent_update_and_target_attempt(self):
+        def inactive(state=None):
+            raise ControllerStatusError('Controller cartesian_stream_controller is inactive', state)
+        self.experiment.robot.check_controller.side_effect = inactive
+        self.fail_loop(ControllerStatusError)
+        self.experiment.controller.step.assert_not_called()
+        self.experiment.robot.send_pose.assert_not_called()
+        self.experiment.robot.gripper_start.assert_not_called()
+        report = self.report()
+        self.assertIn('inactive', report['controller_error'])
+        self.assertEqual(report['robot_state_reasons'], [])
+        self.assertEqual(report['robot_snapshot']['robot_mode'], 2)
+        self.assertEqual(report['history'][-1]['location'], 'check_controller')
+        self.assertEqual(report['target_attempt_count'], 0)
+
+    def test_inactive_controller_interrupts_initialization_wait_without_polling_worker(self):
+        self.experiment.robot.check_controller.side_effect = ControllerStatusError('controller inactive')
+        poll = Mock(return_value={'ready': True})
+        with self.assertRaises(ControllerStatusError):
+            self.experiment.wait(poll, 'Waiting for test worker')
+        poll.assert_not_called()
+        self.experiment.robot.send_pose.assert_not_called()
+        self.experiment.robot.gripper_start.assert_not_called()
 
     def test_camera_error_does_not_claim_loop_sample_is_exact_error_sample(self):
         self.experiment.camera.latest.side_effect = RuntimeError('camera disconnected')

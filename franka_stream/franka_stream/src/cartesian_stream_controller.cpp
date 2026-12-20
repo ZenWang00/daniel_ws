@@ -222,7 +222,8 @@ class CartesianStreamController : public controller_interface::ControllerInterfa
 
     // 2. Ruckig step. Rotations are rotation vectors about the current reference orientation,
     //    re-based every cycle, so the rotational state starts at 0 and stays small.
-    const bool fresh = target_time_ > 0.0 && now_s() - target_time_ <= timeout_;
+    const double target_age = target_time_ > 0.0 ? now_s() - target_time_ : -1.0;
+    const bool fresh = target_time_ > 0.0 && target_age <= timeout_;
     const Eigen::Vector3d rot_target = log_q(target_quat_ * quat_.conjugate());
     for (size_t i = 0; i < 3; ++i) {
       input_.current_position[i] = pos_[i];
@@ -233,8 +234,12 @@ class CartesianStreamController : public controller_interface::ControllerInterfa
     input_.control_interface =
         fresh ? ruckig::ControlInterface::Position : ruckig::ControlInterface::Velocity;
     otg_.delta_time = dt;
-    if (otg_.update(input_, output_) < 0) {
-      RCLCPP_ERROR(get_node()->get_logger(), "Ruckig error: stopping");
+    const auto result = otg_.update(input_, output_);
+    if (result < 0) {
+      RCLCPP_ERROR(get_node()->get_logger(),
+                   "Ruckig error: stopping; result=%d dt_s=%.9g robot_time_s=%.9g "
+                   "fresh=%d target_age_s=%.9g",
+                   static_cast<int>(result), dt, t, static_cast<int>(fresh), target_age);
       return controller_interface::return_type::ERROR;
     }
     for (size_t i = 0; i < 3; ++i) {

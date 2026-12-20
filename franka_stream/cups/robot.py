@@ -41,6 +41,15 @@ class RobotStateError(RuntimeError):
             f"robot_mode={state['robot_mode']}; robot_errors={state['errors']!r}")
 
 
+class ControllerStatusError(RuntimeError):
+    """A controller-manager failure, distinct from a physical robot fault."""
+
+    def __init__(self, message, state=None):
+        self.controller_error = str(message)
+        self.robot_snapshot = deepcopy(state)
+        super().__init__(self.controller_error)
+
+
 def check_robot_state(state):
     """Apply the existing motion gate without querying or changing the robot."""
     reasons = []
@@ -139,6 +148,7 @@ class Robot:
         self._stop_future = None
         self._publisher = None
         self._clients = {}
+        self._controller_status = None
         self.node.create_subscription(FrankaRobotState,
             "/franka_robot_state_broadcaster/robot_state", self._on_state, qos_profile_sensor_data)
         self.node.create_subscription(JointState, "/franka_gripper/joint_states", self._on_width, 10)
@@ -158,13 +168,23 @@ class Robot:
         self._executor.add_node(self.node)
         self._thread = threading.Thread(target=self._executor.spin, name="cups-ros", daemon=True)
         self._thread.start()
-        deadline = self.clock() + timeout
-        while self._state is None:
-            if self.clock() >= deadline:
-                reason = self._state_error or "No full FrankaRobotState on /franka_robot_state_broadcaster/robot_state"
-                self.close()
-                raise RuntimeError(reason)
-            time.sleep(.02)
+        try:
+            deadline = self.clock() + timeout
+            while self._state is None:
+                if self.clock() >= deadline:
+                    reason = self._state_error or "No full FrankaRobotState on /franka_robot_state_broadcaster/robot_state"
+                    raise RuntimeError(reason)
+                time.sleep(.02)
+            if self.live:
+                from controller_status import ControllerStatus
+                self._controller_status = ControllerStatus(self.node)
+                try:
+                    self._controller_status.__enter__()
+                except RuntimeError as exc:
+                    raise ControllerStatusError(exc) from exc
+        except BaseException:
+            self.close()
+            raise
 
     def _on_state(self, msg):
         try:
@@ -216,6 +236,19 @@ class Robot:
         if not self.live:
             raise RuntimeError("Preview mode does not publish robot or gripper commands")
 
+    def check_controller(self, state=None):
+        """Read cached controller health only; preview creates no watcher."""
+        if not self.live:
+            return None
+        try:
+            if self._controller_status is None:
+                raise RuntimeError("Controller status unavailable for cartesian_stream_controller")
+            return self._controller_status.check()
+        except RuntimeError as exc:
+            # Only an explicitly supplied command/loop sample is evidence here.
+            # A fresh snapshot would describe a different instant than the gate.
+            raise ControllerStatusError(exc, state) from exc
+
     def interfaces(self):
         """Read-only ROS graph and measurement checks, without creating action clients."""
         from rclpy.action.graph import get_action_names_and_types
@@ -235,6 +268,7 @@ class Robot:
         self._require_live()
         state = self.snapshot()
         check_robot_state(state)
+        self.check_controller(state=state)
         pose = np.asarray(pose, dtype=float)
         if pose.shape != (7,) or not np.isfinite(pose).all() or np.linalg.norm(pose[3:]) < 1e-8:
             raise ValueError("Expected a finite EE target")
@@ -259,6 +293,7 @@ class Robot:
         state = self.snapshot()
         if state["width_age"] > .5 or state["age"] > .2:
             raise RuntimeError("Fresh arm and gripper measurements are required")
+        self.check_controller(state=state)
         client = self._clients[kind]
         if not client.server_is_ready():
             raise RuntimeError(f"Franka gripper {kind} action server unavailable")
@@ -357,7 +392,15 @@ class Robot:
                         self._thread.join(timeout=1.)
             finally:
                 try:
-                    self.node.destroy_node()
+                    # Destroy the watcher's timer/client only after the executor
+                    # has stopped using callbacks. Cancelling a gripper above
+                    # deliberately remains allowed after controller inactivity.
+                    watcher = getattr(self, '_controller_status', None)
+                    if watcher is not None:
+                        watcher.close()
                 finally:
-                    if self._owns_context:
-                        self._rclpy.try_shutdown()
+                    try:
+                        self.node.destroy_node()
+                    finally:
+                        if self._owns_context:
+                            self._rclpy.try_shutdown()

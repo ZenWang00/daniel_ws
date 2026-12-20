@@ -126,6 +126,8 @@ class Experiment:
         print(status, flush=True)
         deadline = time.monotonic()+timeout
         while True:
+            if self.args.live and self.robot is not None:
+                self.robot.check_controller()
             result = poll()
             if result is not None:
                 return result
@@ -192,6 +194,7 @@ class Experiment:
         frame = self.wait_for_camera()
         self.mapping = input_mapping(frame['arrays']['T_base_camera'])
         snapshot = self.robot.snapshot()
+        controller_health = self.robot.check_controller(state=snapshot) if self.args.live else None
         self.validator = Validator(snapshot, self.bounds_min, self.bounds_max)
         manifest_bytes = (Path(__file__).resolve().parents[2]/'docker/cups-models.json').read_bytes()
         model_manifest = json.loads(manifest_bytes)
@@ -199,6 +202,7 @@ class Experiment:
                     mode='check' if self.args.check else ('live' if self.args.live else 'preview'),
                     requires_lb=False, input_policy='neutral_stick_then_direct_a_confirm_v1',
                     stick_speed_m_s=self.stick_speed,
+                    controller_health=controller_health,
                     camera=self.camera.manifest, cups_fixed_per_attempt=True,
                     initial_frame=frame_payload(frame), camera_startup=frame['startup_stability'],
                     bounds_min=self.bounds_min.tolist(), bounds_max=self.bounds_max.tolist(),
@@ -209,6 +213,7 @@ class Experiment:
         self.log('startup', robot_frame=snapshot['frame'], calibration=self.camera.manifest,
                  gamepad=self.pad.name, fk_errors=self.validator.fk_errors, requires_lb=False,
                  stick_speed_m_s=self.stick_speed,
+                 controller_health=controller_health,
                  input_policy='neutral_stick_then_direct_a_confirm_v1')
         return frame
 
@@ -505,6 +510,9 @@ class Experiment:
             if snapshot['age'] > .2:
                 from .robot import RobotStateError
                 raise RobotStateError(snapshot, ('state_stale',))
+            if self.args.live:
+                self.control_trace.update(location='check_controller')
+                self.control_trace.update(controller_health=self.robot.check_controller(state=snapshot))
             self.control_trace.update(location='read_camera')
             frame = self.camera.latest()
             if frame is not None:

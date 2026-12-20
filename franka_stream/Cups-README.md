@@ -119,6 +119,13 @@ GraspNet 没有输出候选、候选无法匹配杯子、全部未通过宽度/�
 
 ## 执行抓取
 
+`--live` 在视觉初始化前确认 M70q 的 `cartesian_stream_controller` 为 `active`。
+之后异步查询控制器状态（每 0.25 秒一次，确认信息最多有效 1 秒），初始化等待、控制循环、
+发布目标和新夹爪动作都检查缓存。控制器停用、服务失联或确认过期时停止并说明原因，
+不自动恢复或激活；已有夹爪动作的取消/停止处理仍可执行。
+状态广播器继续发布、置信度随摇杆变化、目标发布函数返回，都不能代替控制器激活确认。
+PREVIEW 和 `--check` 保持订阅/接口检查行为，不要求运动控制器激活。
+
 完成上述检查并确认画面中的候选后，用相同命令加 `--live`：
 
 ```bash
@@ -175,6 +182,7 @@ X、Y、Z 到 pre-grasp，再调整姿态、接近并闭合夹爪。A 在忙碌�
 不将事后读取冒充故障瞬间的数据。发布尝试数与 `publish()` 返回数分别计数，
 返回成功不证明 M70q 接受或机器人执行了目标。
 `gripper_submitted` 同样只表示本地夹爪调用返回，实际接受、取消和完成仍以动作反馈为准。
+控制器生命周期错误单独记录为 `controller_error`，不混入机器人的物理故障标志。
 
 历史只在内存中有界保存，机器人清理/夹爪取消处理完成后才写入故障文件；
 100 个周期在正常 50 Hz 下约为 2 秒，不能替代 M70q 的完整 1 kHz 关节轨迹。
@@ -232,3 +240,38 @@ FR3 校验检查实际工具变换、工作空间及两端 IK；它不宣称证�
 单 D405 版本保留 SAM/DINO/Cutie，缺少原双视角的遮挡恢复能力；丢失的点隐藏，固定候选仍保留。
 
 本地测试与 station 硬件测试分开记录，见 [验证记录](../docker/CUPS-VALIDATION.md)。
+
+## M70q 控制器停用与日志更新
+
+先退出所有 cups/手柄运动客户端，再处理 M70q。`franka.sh start` 会激活当前位置保持控制，
+并非只读查询。故障后先保存 M70q 的 `ros2_control_node_*.log`；在 Desk 查看并处理实际错误，
+确认 FCI 可用后再重新启动。单纯关闭 Desk 浏览器或拉取 station 代码不会激活已停用的控制器。
+
+若日志出现 `Ruckig error: stopping`，它表示轨迹生成器返回错误并导致控制器停用。
+新的同一条日志增加 `result`（原始错误码）、`dt_s`（使用的控制步长）、`robot_time_s`、
+`fresh` 和 `target_age_s`；尚未收到目标时 `target_age_s=-1`。这些字段不改变轨迹、限制或错误处理。
+M70q 使用编译后的控制器，station 的 `git pull` 只更新源码，不会更新已安装的 `.so`。
+若采用仓库管理的 M70q `franka_stream_ws`，部署这条日志需要以下步骤：
+
+```bash
+cd /home/marcomaccarini/shared/daniel_ws
+git pull --ff-only
+bash franka_stream/franka.sh stop
+bash franka_stream/franka.sh deploy
+```
+
+`deploy` 会同步仓库中的 `franka_stream` 包（包含配置）到 M70q 并编译。
+编译成功、Desk/FCI 已就绪后，在独立终端执行并保持终端打开：
+
+```bash
+bash franka_stream/franka.sh start
+```
+
+另一个终端只读查询，确认 `cartesian_stream_controller` 为 `active`：
+
+```bash
+python3 docker/station.py client timeout 8 ros2 service call /controller_manager/list_controllers controller_manager_msgs/srv/ListControllers '{}'
+```
+
+控制器未激活时，新 `cups --live` 会直接报告原因。重新启动成功不证明原 Ruckig 故障已修复；
+若再次出错，应保留带具体错误码的新日志。以上部署不需要重建 station 的 Docker 镜像。
