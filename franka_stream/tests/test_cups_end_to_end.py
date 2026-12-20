@@ -19,8 +19,9 @@ from cups.vision_worker import frame_digest, frame_from_request
 
 class EndToEndTests(unittest.TestCase):
     def exercise(self, live, *, check=False, mask_error=False, semantic_error=False, no_points=False,
-                 initial_failures=0, retry_failures=0, cloud_failures=0, invalid_tracks=0,
-                 empty_detection=False, toggle_lb=False, stick_speed=.03):
+                 initial_failures=0, replan_failures=0, cloud_failures=0, invalid_tracks=0,
+                 empty_detection=False, toggle_lb=False, stick_speed=.03,
+                 manual_replan=False, grasp_feedback_status="succeeded"):
         with tempfile.TemporaryDirectory() as directory:
             args = argparse.Namespace(session=directory, calibration='unused', device='unused',
                 api_config=None, live=live, check=check, headless=True,
@@ -41,8 +42,11 @@ class EndToEndTests(unittest.TestCase):
             failed_detections = []
             tracked_frames = []
             cloud_rejections = []
-            remaining_failures = [initial_failures, retry_failures]
-            retry_heartbeats = []
+            remaining_failures = [initial_failures, replan_failures]
+            replan_heartbeats = []
+            cloud_heartbeats = []
+            terminal_ticks = []
+            complete_poses = {}
             camera_counter = [0]
             selected_frame = []
             preview_frames = []
@@ -92,8 +96,10 @@ class EndToEndTests(unittest.TestCase):
                         self.grasp_count += 1
                     return dict(kind=kind, attempt=self.grasp_count)
                 def gripper_poll(self, handle):
-                    failed = handle['kind'] == 'grasp' and handle['attempt'] == 1
-                    return dict(status='failed' if failed else 'succeeded', error='', width=.03, width_age=0.)
+                    status = grasp_feedback_status if handle["kind"] == "grasp" else "succeeded"
+                    return dict(status=status, error="", width=.03, width_age=0.,
+                                ros_status=4 if status == "succeeded" else 6,
+                                action_success=status == "succeeded")
                 def gripper_cancel(self, handle):
                     self.actions.append('cancel')
                 def close(self): self.closed = True
@@ -112,18 +118,44 @@ class EndToEndTests(unittest.TestCase):
                     self.total += 1
                     if experiment.controller is None:
                         return self.gate.update([0., 0.], False, False)
-                    if experiment.controller.phase == 'held_unverified':
-                        raise KeyboardInterrupt
-                    if not live and self.total > 50:
+                    if not live and not manual_replan and self.total > 50:
                         raise KeyboardInterrupt
                     if self.total > 5000:
                         raise RuntimeError('Simulated experiment did not finish')
-                    attempt = experiment.attempt
-                    self.counts[attempt] = self.counts.get(attempt, 0)+1
-                    tick = self.counts[attempt]
-                    # Exercise the real gate through approach, closure and retry,
-                    # either never touching LB or repeatedly pressing/releasing it.
-                    return self.gate.update([0., 0.], bool(toggle_lb and tick % 2), tick == 3)
+                    attempt, phase = experiment.attempt, experiment.controller.phase
+                    key = (attempt, phase)
+                    self.counts[key] = self.counts.get(key, 0)+1
+                    tick = self.counts[key]
+                    lb = bool(toggle_lb and tick % 2)
+                    if not live and manual_replan and phase == 'approach':
+                        if attempt == 2 and tick >= 8:
+                            raise KeyboardInterrupt
+                        return self.gate.update([0., 0.], lb, False,
+                                                b=attempt == 1 and tick == 6)
+                    if phase == 'grasp_complete':
+                        complete_poses.setdefault(attempt, experiment.robot.pose.copy())
+                        np.testing.assert_allclose(experiment.robot.pose, complete_poses[attempt])
+                        terminal_ticks.append((attempt, tick))
+                        # Stick and new A presses after closure cannot start a
+                        # second grasp, open the hand, or leave the held pose.
+                        if tick >= 8 and (not manual_replan or attempt == 2):
+                            raise KeyboardInterrupt
+                        b = bool(manual_replan and attempt == 1 and tick == 6)
+                        return self.gate.update([.4, -.6], lb, tick % 2 == 0, b=b)
+                    if phase == 'replanning':
+                        # Keep A held and pulse B while async inference is busy.
+                        return self.gate.update([.4, -.6], lb, True, b=tick in (3, 5))
+                    if phase == 'approach' and attempt > 1:
+                        # Installing new poses resets the gate: held A/deflected
+                        # stick cannot execute until neutral and a new A edge.
+                        if tick <= 5:
+                            self.assert_no_second_grasp()
+                        return self.gate.update([.4, -.6] if tick <= 3 else [0., 0.],
+                                                lb, tick != 5)
+                    return self.gate.update([0., 0.], lb, phase == 'approach' and tick == 3)
+                def assert_no_second_grasp(self):
+                    if experiment.robot.actions != ['grasp']:
+                        raise AssertionError('Replanning executed an automatic gripper command')
                 def close(self): pass
 
             def vision(op, payload, arrays):
@@ -186,6 +218,14 @@ class EndToEndTests(unittest.TestCase):
                 return dict(payload, diagnostics=dict(diagnostic_id=payload['diagnostic_id'])), dict(rows=rows)
 
             def cloud(*args):
+                if experiment.replan_requested_at is not None:
+                    before = len(experiment.robot.commands)
+                    hold = experiment.replan_hold_pose.copy()
+                    time.sleep(.25)  # Longer than the live control watchdog.
+                    cloud_heartbeats.append(len(experiment.robot.commands)-before)
+                    for command in experiment.robot.commands[before:]:
+                        np.testing.assert_allclose(command, hold)
+                    self.assertEqual(experiment.robot.actions, ['grasp'] if live else [])
                 if len(cloud_rejections) < cloud_failures:
                     cloud_rejections.append(experiment.sample['frame']['frame_id'])
                     raise NoFeasibleGraspError('Cup has no unambiguous measured depth in workspace')
@@ -199,13 +239,18 @@ class EndToEndTests(unittest.TestCase):
                 if slot == 0:
                     self.assertEqual(experiment.robot.commands, [])
                     self.assertEqual(experiment.robot.actions, [])
-                elif remaining_failures[slot]:
-                    self.assertEqual(experiment.controller.phase, 'waiting_for_vision')
-                    self.assertEqual(experiment.robot.actions, ['grasp', 'open'])
-                    # IK/diagnostics run off the control loop even across failures.
+                else:
+                    self.assertEqual(experiment.controller.phase, 'replanning')
+                    self.assertEqual(experiment.robot.actions, ['grasp'] if live else [])
+                    self.assertGreater(sample['frame']['captured_at'], experiment.replan_requested_at)
+                    self.assertGreater(sample['frame']['frame_id'], experiment.replan_frame_id)
+                    # Async B replanning keeps publishing the measured hold pose,
+                    # including when candidate validation fails and retries.
                     before = len(experiment.robot.commands)
                     time.sleep(.08)
-                    retry_heartbeats.append(len(experiment.robot.commands)-before)
+                    replan_heartbeats.append(len(experiment.robot.commands)-before)
+                    for command in experiment.robot.commands[before:]:
+                        np.testing.assert_allclose(command, experiment.replan_hold_pose)
                 if remaining_failures[slot]:
                     remaining_failures[slot] -= 1
                     failed_detections.append(sample['frame']['frame_id'])
@@ -302,7 +347,7 @@ class EndToEndTests(unittest.TestCase):
                                                       frame['arrays']['rgb'])
                     events = [json.loads(line) for line in (Path(directory)/'events.jsonl').read_text().splitlines()]
                     diagnostic_events = [e for e in events if e['event'] == 'keypoint_proposal_diagnostics']
-                    self.assertEqual(len(diagnostic_events), 1)  # No repeat on grasp-empty retry.
+                    self.assertEqual(len(diagnostic_events), 1)  # B does not repeat segmentation/keypoint selection.
                     self.assertEqual(diagnostic_events[0]['counts'], report['counts'])
                 for detection in detections:
                     destination = Path(directory)/'grasp-diagnostics'/detection['diagnostic_id']
@@ -343,7 +388,7 @@ class EndToEndTests(unittest.TestCase):
                 self.assertEqual(stages, ['segment', 'mask_selection', 'propose', 'semantic', 'initialize'])
                 self.assertTrue(any(i > frame['frame_id'] for i in preview_frames))
                 retries = [e for e in events if e['event'] == 'grasp_retry_scheduled']
-                self.assertEqual(len(retries), initial_failures+retry_failures+cloud_failures)
+                self.assertEqual(len(retries), initial_failures+replan_failures+cloud_failures)
                 self.assertEqual(experiment.grasp_retry_count, len(retries))
                 self.assertEqual(remaining_failures, [0, 0])
                 self.assertEqual(len(cloud_rejections), cloud_failures)
@@ -367,19 +412,51 @@ class EndToEndTests(unittest.TestCase):
                 self.assertEqual([d['diagnostic_id'] for d in detections],
                                  [f'attempt-{i+1:04d}' for i in range(len(detections))])
                 if live:
-                    self.assertEqual(experiment.controller.phase, 'held_unverified')
-                    self.assertEqual(experiment.robot.actions, ['grasp', 'open', 'grasp'])
-                    self.assertEqual(len(detections), 2+initial_failures+retry_failures)
-                    self.assertGreater(detections[1]['captured_at'], detections[0]['captured_at'])
-                    self.assertEqual(experiment.attempt, 2)
-                    self.assertEqual(len(retry_heartbeats), retry_failures)
-                    self.assertTrue(all(count >= 2 for count in retry_heartbeats))
+                    expected_attempts = 2 if manual_replan else 1
+                    self.assertEqual(experiment.controller.phase, 'grasp_complete')
+                    self.assertEqual(experiment.robot.actions, ['grasp'] * expected_attempts)
+                    self.assertEqual(len(detections), expected_attempts+initial_failures+replan_failures)
+                    self.assertEqual(experiment.attempt, expected_attempts)
+                    self.assertTrue(terminal_ticks)
+                    complete_events = [e for e in events if e['event'] == 'state'
+                        and e.get('transition') == 'gripper_action_finished_manual_verification']
+                    self.assertEqual(len(complete_events), expected_attempts)
+                    for event in complete_events:
+                        self.assertEqual(event['gripper_feedback']['status'], grasp_feedback_status)
+                        self.assertIsNone(event['gripper_command'])
+                        self.assertEqual(event['grasp_verification'], 'manual')
+                    requests = [e for e in events if e['event'] == 'replan_requested']
+                    self.assertEqual(len(requests), int(manual_replan))
+                    self.assertNotIn('empty_grasp', [e.get('transition') for e in events])
+                    self.assertNotIn('opening', [e.get('phase') for e in events])
+                    if manual_replan:
+                        saved = json.loads((Path(directory)/'attempt-2.json').read_text())
+                        self.assertEqual(saved['trigger'], 'B')
+                        self.assertEqual(saved['replan_requested_at'], requests[0]['requested_at'])
+                        self.assertGreater(saved['captured_at'], requests[0]['requested_at'])
+                        self.assertGreater(saved['frame_id'], requests[0]['previous_frame_id'])
+                        self.assertEqual(len(replan_heartbeats), 1+replan_failures)
+                        self.assertTrue(all(count >= 2 for count in replan_heartbeats))
+                        self.assertEqual(len(cloud_heartbeats), 1+replan_failures)
+                        self.assertTrue(all(count >= 5 for count in cloud_heartbeats))
+                        self.assertTrue(any(e['event'] == 'replan_ignored' for e in events))
                 else:
                     self.assertEqual(experiment.robot.commands, [])
                     self.assertEqual(experiment.robot.actions, [])
                     self.assertEqual(experiment.controller.phase, 'approach')
-                    self.assertEqual(experiment.attempt, 1)
-                    self.assertEqual(len(detections), 1+initial_failures)
+                    expected_attempts = 2 if manual_replan else 1
+                    self.assertEqual(experiment.attempt, expected_attempts)
+                    self.assertEqual(len(detections), expected_attempts+initial_failures+replan_failures)
+                    requests = [e for e in events if e['event'] == 'replan_requested']
+                    self.assertEqual(len(requests), int(manual_replan))
+                    if manual_replan:
+                        saved = json.loads((Path(directory)/'attempt-2.json').read_text())
+                        self.assertEqual(saved['trigger'], 'B')
+                        self.assertEqual(saved['replan_requested_at'], requests[0]['requested_at'])
+                        self.assertGreater(saved['captured_at'], requests[0]['requested_at'])
+                        self.assertGreater(saved['frame_id'], requests[0]['previous_frame_id'])
+                        self.assertEqual(saved['ids'], [7])
+                        self.assertEqual(saved['weights'], [1.])
             finally:
                 experiment.close()
                 for worker in workers: worker.join(timeout=2)
@@ -387,14 +464,20 @@ class EndToEndTests(unittest.TestCase):
     def test_preview_never_executes_pose_or_gripper_even_when_a_pressed(self):
         self.exercise(False)
 
-    def test_live_adapter_empty_retry_retains_semantics_then_holds_unverified(self):
+    def test_preview_b_refreshes_before_first_capture_without_robot_commands(self):
+        self.exercise(False, manual_replan=True)
+
+    def test_live_success_waits_for_human_without_releasing_or_regrasping(self):
         self.exercise(True)
 
-    def test_custom_stick_speed_reaches_controller_and_survives_empty_retry(self):
-        self.exercise(True, stick_speed=.01)
+    def test_live_failed_result_waits_for_human_without_releasing_or_regrasping(self):
+        self.exercise(True, grasp_feedback_status="failed")
 
-    def test_lb_toggling_does_not_abort_live_capture_or_empty_retry(self):
-        self.exercise(True, toggle_lb=True)
+    def test_custom_stick_speed_survives_manual_b_replan(self):
+        self.exercise(True, stick_speed=.01, manual_replan=True)
+
+    def test_lb_toggling_does_not_abort_capture_or_trigger_release(self):
+        self.exercise(True, toggle_lb=True, grasp_feedback_status="failed")
 
     def test_check_exercises_all_masks_without_either_vlm_call(self):
         self.exercise(False, check=True)
@@ -402,8 +485,9 @@ class EndToEndTests(unittest.TestCase):
     def test_initial_grasp_retries_past_three_failures_without_repeating_semantics(self):
         self.exercise(False, initial_failures=4)
 
-    def test_empty_grasp_replanning_keeps_hold_heartbeat_and_retries_until_success(self):
-        self.exercise(True, initial_failures=2, retry_failures=2)
+    def test_b_replanning_uses_fresh_frame_keeps_hold_and_retries_without_vlm(self):
+        self.exercise(True, initial_failures=2, replan_failures=2, manual_replan=True,
+                      grasp_feedback_status="failed")
 
     def test_cloud_rejection_waits_for_new_valid_tracking_before_inference(self):
         self.exercise(False, cloud_failures=2, invalid_tracks=2)

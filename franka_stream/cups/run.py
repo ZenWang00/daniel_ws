@@ -91,6 +91,9 @@ class Experiment:
         self.grasp_retry_frame = None
         self.grasp_retry_after = self.grasp_retry_due = 0.
         self.grasp_retry_message = None
+        self.replan_requested_at = None
+        self.replan_hold_pose = None
+        self.replan_frame_id = None
         self.mapping = None
         self.last_logged = None
         self.control_trace = ControlTrace()
@@ -218,6 +221,7 @@ class Experiment:
         atomic_json(self.directory/'session.json', dict(baseline_commit=BASELINE_COMMIT, task=TASK,
                     mode='check' if self.args.check else ('live' if self.args.live else 'preview'),
                     requires_lb=False, input_policy='neutral_stick_then_direct_a_confirm_v1',
+                    replan_button='B', grasp_completion_policy='manual_verification_no_auto_release_v1',
                     stick_speed_m_s=self.stick_speed,
                     controller_health=controller_health,
                     camera=self.camera.manifest, cups_fixed_per_attempt=True,
@@ -354,26 +358,65 @@ class Experiment:
 
     def install_grasps(self, sample, grasps):
         from .control import Controller
-        if self.controller is None:
-            self.controller = Controller(grasps, self.weights, sample['frame']['arrays']['T_base_camera'][:3, 0],
-                                         ensure_open=self.args.live, stick_speed=self.stick_speed)
-            self.pad.gate = InputGate()
-        else:
-            self.controller.complete_retry(grasps, sample['frame']['captured_at'])
+        first = self.controller is None
+        requested_at = self.replan_requested_at
+        if not first:
+            if (requested_at is None or sample['frame']['captured_at'] <= requested_at
+                    or sample['frame']['frame_id'] <= self.replan_frame_id):
+                raise RuntimeError('Manual replan requires a frame captured after B was pressed')
+            if [g.get('keypoint_index') for g in grasps] != self.ids:
+                raise ValueError('Manual replan changed the original keypoint identities')
+        # Only the original pre-motion opening may still be pending. Replanning
+        # after closure never arms an automatic release on the next stick/A.
+        ensure_open = self.args.live and (first or self.controller._needs_open)
+        self.controller = Controller(grasps, self.weights, sample['frame']['arrays']['T_base_camera'][:3, 0],
+                                     ensure_open=ensure_open, stick_speed=self.stick_speed)
+        self.pad.gate = InputGate()
+        self.handle = None
+        self.replan_requested_at = self.replan_hold_pose = None
+        self.replan_frame_id = None
         self.grasps = grasps
         self.grasp_retry_frame = None
         self.grasp_retry_after = self.grasp_retry_due = 0.
         self.grasp_retry_message = None
         self.attempt += 1
         atomic_json(self.directory/f'attempt-{self.attempt}.json', dict(frame_id=sample['frame']['frame_id'],
-                    captured_at=sample['frame']['captured_at'], ids=self.ids, weights=self.weights, grasps=grasps))
-        self.status = 'Ready: center stick once, then move directly; A within 5 cm of selected grasp; LB unused'
+                    captured_at=sample['frame']['captured_at'], ids=self.ids, weights=self.weights, grasps=grasps,
+                    trigger='initialization' if first else 'B', replan_requested_at=requested_at))
+        self.status = 'Ready: center stick; A captures within 5 cm; B refreshes poses; LB unused'
         frame_id = sample['frame']['frame_id']
         self.announce(f'READY: feasible grasp set installed; attempt={self.attempt}; '
                       f'grasp_generation={self.detection_count}; frame={frame_id}; objects={len(grasps)}. '
-                      'Center stick once; A confirms capture.',
+                      'Center stick once; A confirms capture; B refreshes poses.',
                       event='candidates_ready', attempt=self.attempt,
-                      grasp_generation=self.detection_count, frame_id=frame_id)
+                      grasp_generation=self.detection_count, frame_id=frame_id,
+                      trigger='initialization' if first else 'B', replan_requested_at=requested_at)
+
+    def request_replan(self, snapshot, feedback):
+        """B requests perception only; never overlap a capture/gripper action."""
+        phase = self.controller.phase
+        action_finished = (self.handle is None or (feedback is not None
+            and feedback.get('status') in ('succeeded', 'failed', 'cancelled') and not feedback.get('error')))
+        if (self.replan_requested_at is not None
+                or phase not in ('approach', 'grasp_complete', 'capture_stopped')
+                or not action_finished):
+            self.announce(f'B ignored: {phase}; wait for the current action to finish.',
+                          event='replan_ignored', phase=phase)
+            return False
+        self.replan_requested_at = time.monotonic()
+        self.replan_hold_pose = np.asarray(snapshot['pose'], dtype=float).copy()
+        self.replan_frame_id = self.sample['frame']['frame_id']
+        self.controller.phase = 'replanning'
+        self.grasps = []  # Do not display obsolete candidates as usable targets.
+        self.grasp_retry_frame = None
+        self.grasp_retry_after = self.grasp_retry_due = 0.
+        self.grasp_retry_message = None
+        self.status = 'B: waiting for fresh tracked RGB-D; holding position; no gripper command'
+        self.announce(self.status, event='replan_requested', previous_phase=phase,
+                      requested_at=self.replan_requested_at,
+                      previous_frame_id=self.sample['frame']['frame_id'],
+                      hold_pose=self.replan_hold_pose, robot_gripper_command_sent=False)
+        return True
 
     def schedule_grasp_retry(self, sample, error, stage):
         """Only a missing feasible set is recoverable; infrastructure errors propagate."""
@@ -401,7 +444,7 @@ class Experiment:
     def next_grasp_observation(self):
         """Initial planning only: keep preview/input alive while tracking fresh frames.
 
-        The live retry path uses loop() instead, so robot hold targets never wait
+        The manual replan path uses loop() instead, so robot hold targets never wait
         for tracking, GraspNet, IK, or this retry delay.
         """
         while True:
@@ -518,7 +561,7 @@ class Experiment:
                       'PREVIEW control loop entered; robot output disabled.',
                       event='control_loop_started', live=self.args.live)
         pending_frame = None
-        detection_sample = selection_future = None
+        detection_sample = detection_future = selection_future = None
         period = .02
         previous_tick = None
         while True:
@@ -550,8 +593,16 @@ class Experiment:
             self.control_trace.update(location='gripper_feedback')
             feedback = self.robot.gripper_poll(self.handle) if self.handle is not None else None
             self.control_trace.update(gripper_feedback=feedback, location='compute_target')
-            self.result = self.controller.step(state['stick'], state['a_pressed'] and self.args.live,
-                                                state['enabled'], snapshot, feedback)
+            if state.get('b_pressed'):
+                self.request_replan(snapshot, feedback)
+            if self.replan_requested_at is not None:
+                self.result = dict(pose=self.replan_hold_pose.copy(), gripper=None,
+                                   phase='replanning', selected=None, locked=None,
+                                   confidence=np.asarray(self.weights).copy(),
+                                   capture_state=None, event=None, error=None)
+            else:
+                self.result = self.controller.step(state['stick'], state['a_pressed'] and self.args.live,
+                                                    state['enabled'], snapshot, feedback)
             route = getattr(getattr(self.controller, 'core', None), 'capture_route', None)
             self.control_trace.update(result=self.result, phase=self.result['phase'],
                                       route_stage=getattr(route, 'stage', None))
@@ -591,21 +642,33 @@ class Experiment:
                 self.log('preview_a', capture_state=self.result['capture_state'], robot_commands_sent=False)
             event_key = (self.result['phase'], self.result.get('event'), self.result.get('error'))
             if self.last_logged != event_key:
+                from .grasp_diagnostics import json_safe
                 self.log('state', phase=self.result['phase'], transition=self.result.get('event'),
-                         error=self.result.get('error'), selected=self.result['selected'])
+                         error=self.result.get('error'), selected=self.result['selected'],
+                         gripper_feedback=json_safe(feedback), gripper_command=command,
+                         grasp_verification='manual')
                 self.last_logged = event_key
             if self.last_announced_phase != self.result['phase']:
                 self.announce(f'Phase: {self.last_announced_phase or "preparing"} -> {self.result["phase"]}')
                 self.last_announced_phase = self.result['phase']
             self.status = self.result.get('error') or self.result['phase']
-            if self.result['phase'] == 'held_unverified':
-                self.status = 'Gripper reports completion; intended object identity is unverified'
+            if self.result['phase'] == 'grasp_complete':
+                self.status = 'Gripper action finished; judge grasp manually; B refreshes poses; no auto release'
+            elif self.result['phase'] == 'capture_stopped':
+                self.status = 'Capture stopped; no auto release; B refreshes poses'
             self.control_trace.update(location='poll_workers')
             tracked = self.vision.poll()
             if tracked is not None:
                 self.sample = observation(pending_frame, tracked, self.ids)
                 pending_frame = None
-            detected = self.grasp.poll()
+            if detection_future is not None and detection_future.done():
+                try:
+                    detection_future.result()
+                except NoFeasibleGraspError as error:
+                    self.schedule_grasp_retry(detection_sample, error, 'cloud')
+                    detection_sample = None
+                detection_future = None
+            detected = self.grasp.poll() if detection_future is None else None
             if detected is not None:
                 self.validate_detection(detection_sample['frame'], detected)
                 selection_future = self.pool.submit(self.prepare_detected, detection_sample, detected)
@@ -617,24 +680,24 @@ class Experiment:
                 else:
                     self.install_grasps(detection_sample, grasps)
                 detection_sample = selection_future = None
-            if (self.controller.phase == 'waiting_for_vision' and detection_sample is None
-                    and self.sample['frame']['captured_at'] > self.controller.retry_after
+            if (self.replan_requested_at is not None and detection_sample is None
+                    and self.sample['frame']['captured_at'] > self.replan_requested_at
+                    and self.sample['frame']['frame_id'] > self.replan_frame_id
                     and self.grasp_retry_ready(self.sample) and not self.vision.busy):
                 detection_sample = self.sample
-                try:
-                    self.begin_detection(detection_sample)
-                except NoFeasibleGraspError as error:
-                    self.schedule_grasp_retry(detection_sample, error, 'cloud')
-                    detection_sample = None
+                # Full-resolution cloud building, hashing and IPC copies must
+                # not interrupt the 50 Hz holding target stream during B refresh.
+                detection_future = self.pool.submit(self.begin_detection, detection_sample)
             # Grasp generation and continuous tracking share a GPU but never overlap.
             if (detection_sample is None and not self.vision.busy
                     and frame['frame_id'] > self.sample['frame']['frame_id']):
                 pending_frame = frame
                 self.vision.submit('track', frame_payload(frame), frame['arrays'])
-            if self.controller.phase == 'waiting_for_vision':
+            if self.replan_requested_at is not None:
                 self.status = ('Checking FR3 endpoint IK' if selection_future is not None else
+                               'Preparing fresh cloud for GraspNet' if detection_future is not None else
                                'Generating fixed grasps for this attempt' if detection_sample is not None else
-                               self.grasp_retry_message or 'Waiting for valid tracked RGB-D')
+                               self.grasp_retry_message or 'B: waiting for fresh tracked RGB-D; holding position')
             self.control_trace.update(location='render')
             self.show(frame, state)
             self.camera.latest()  # Surface capture-thread errors even if rendering is disabled.

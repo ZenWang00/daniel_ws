@@ -114,5 +114,5 @@ def render(frame, *, ids=(), points=None, grasps=(), confidence=None, selected=N
         c = (70, 90, 255) if i == 0 else (90, 255, 90)
         cv2.arrowedLine(image, tuple(origin), tuple(end), c, 2, cv2.LINE_AA, tipLength=.2)
         text(label, tuple(end+[5, -6]), c, .38)
-    text('Stick move | A capture | Q/Esc exit', (12, h-12), scale=.43)
+    text('Stick move | A capture | B refresh grasps | Q/Esc exit', (12, h-12), scale=.43)
     return image

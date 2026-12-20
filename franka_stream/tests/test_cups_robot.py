@@ -284,6 +284,7 @@ def test_result_distinguishes_device_failure_error_rejection_and_success():
         result = r.gripper_poll(GripperHandle("grasp", 100., Future(goal, True)))
         assert result["status"] == expected and result["error"] == error
         assert result["ros_status"] == ros_status
+        assert result['action_success'] is success  # Raw evidence, not an empty-grasp decision.
     goal = Goal(); goal.accepted = False
     assert r.gripper_poll(GripperHandle("grasp", 100., Future(goal, True)))["status"] == "rejected"
     goal = Goal(); goal.result = Future(NS(status=0,result=NS(success=True,error="")), True)

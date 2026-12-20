@@ -1,4 +1,5 @@
 import importlib.util
+from array import array
 import json
 from pathlib import Path
 import tempfile
@@ -11,7 +12,7 @@ import numpy as np
 
 from cups.camera import rectification_map, raster_depth
 from cups.display import project, input_mapping, input_axis_pixels, render
-from cups.input import InputGate, CupPad, EVENT, BUTTON, AXIS
+from cups.input import InputGate, CupPad, EVENT, BUTTON, AXIS, INIT, BTN_SOUTH, BTN_EAST, BTN_TL
 from cups.ipc import WorkerClient, WorkerError, serve
 from cups.run import observation, usable_observation, load_api_config, Experiment, main
 
@@ -118,11 +119,75 @@ class GamepadGateTests(unittest.TestCase):
         self.assertTrue(gate.update([0, 0], False, False, edge=True)['a_pressed'])
         self.assertFalse(gate.update([0, 0], False, False, edge=False)['a_pressed'])
 
+    def test_b_requires_release_then_fresh_edge_but_not_centered_stick(self):
+        gate = InputGate()
+        self.assertFalse(gate.update([1, 0], False, False, b=True)['b_pressed'])
+        self.assertFalse(gate.update([1, 0], False, False, b=True)['b_pressed'])
+        gate.update([1, 0], False, False, b=False)
+        output = gate.update([1, 0], False, False, b=True)
+        self.assertTrue(output['b_pressed'])
+        self.assertTrue(output['b'])
+        self.assertFalse(output['enabled'])
+        self.assertFalse(output['a_pressed'])
+        self.assertFalse(gate.update([1, 0], True, False, b=True)['b_pressed'])
+
+    def test_resync_discards_b_edge_and_requires_new_release(self):
+        gate = InputGate()
+        gate.update([0, 0], False, False)
+        self.assertFalse(gate.update([0, 0], False, False, b=True,
+                                     reset=True, b_edge=True)['b_pressed'])
+        self.assertFalse(gate.update([0, 0], False, False, b=True)['b_pressed'])
+        gate.update([0, 0], False, False, b=False)
+        self.assertTrue(gate.update([0, 0], False, False, b=True)['b_pressed'])
+
+    def test_b_device_index_comes_from_linux_button_code(self):
+        data = {0x13: b'Xbox\0', 0x11: bytes([2]), 0x32: bytes([0, 1]),
+                0x12: bytes([4]), 0x34: array('H', [BTN_TL, 0x133, BTN_EAST, BTN_SOUTH]).tobytes()}
+        with patch('cups.input.os.open', return_value=123), \
+             patch('cups.input.os.close'), \
+             patch('cups.input._joystick_info', side_effect=lambda fd, code, size: data[code]):
+            with CupPad('unused') as pad:
+                self.assertEqual((pad._a, pad._b, pad._lb), (3, 2, 0))
+
+    def test_real_event_batch_preserves_b_tap_without_repeating_it(self):
+        pad = CupPad('unused')
+        pad.fd = 123
+        pad._x, pad._y, pad._a, pad._b, pad._lb = 0, 1, 0, 2, 4
+        pad.axes, pad.buttons = {0: 0., 1: 0.}, {0: False, 2: False, 4: False}
+        pad._in_init = False
+        pad.gate.update([0, 0], False, False, b=False)
+        batch = EVENT.pack(1, 1, BUTTON, 2) + EVENT.pack(2, 0, BUTTON, 2)
+        with patch('cups.input.os.read', side_effect=[batch, BlockingIOError()]):
+            output = pad.read()
+        self.assertTrue(output['b_pressed'])
+        self.assertFalse(output['b'])
+        self.assertFalse(output['a_pressed'])
+        with patch('cups.input.os.read', side_effect=BlockingIOError()):
+            self.assertFalse(pad.read()['b_pressed'])
+
+    def test_device_init_with_b_held_does_not_request_replan(self):
+        pad = CupPad('unused')
+        pad.fd = 123
+        pad._x, pad._y, pad._a, pad._b, pad._lb = 0, 1, 0, 2, 4
+        pad.axes, pad.buttons = {}, {}
+        pad._in_init = False
+        batch = (EVENT.pack(1, 0, BUTTON | INIT, 0)
+                 + EVENT.pack(2, 1, BUTTON | INIT, 2)
+                 + EVENT.pack(3, 0, BUTTON | INIT, 4)
+                 + EVENT.pack(4, 0, AXIS | INIT, 0)
+                 + EVENT.pack(5, 0, AXIS | INIT, 1))
+        with patch('cups.input.os.read', side_effect=[batch, BlockingIOError()]):
+            output = pad.read()
+        self.assertTrue(output['reset'])
+        self.assertFalse(output['b_pressed'])
+        with patch('cups.input.os.read', side_effect=BlockingIOError()):
+            self.assertFalse(pad.read()['b_pressed'])
+
     def test_real_event_batch_ignores_lb_release_and_accepts_a(self):
         pad = CupPad('unused')
         pad.fd = 123
-        pad._x, pad._y, pad._a, pad._lb = 0, 1, 0, 4
-        pad.axes, pad.buttons = {0: 0., 1: 0.}, {0: False, 4: False}
+        pad._x, pad._y, pad._a, pad._b, pad._lb = 0, 1, 0, 2, 4
+        pad.axes, pad.buttons = {0: 0., 1: 0.}, {0: False, 2: False, 4: False}
         pad._in_init = False
         pad.gate.update([0, 0], False, False)
         batch = (EVENT.pack(1, 18022, AXIS, 0) + EVENT.pack(2, 1, BUTTON, 4)

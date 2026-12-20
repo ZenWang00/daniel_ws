@@ -133,55 +133,88 @@ def closing_controller(clock=lambda: 20., stick_speed=.03):
     return c, snapshot
 
 
-def test_closure_is_once_and_completed_action_has_unverified_identity():
+@pytest.mark.parametrize("status", ["succeeded", "failed"])
+@pytest.mark.parametrize("width", [None, 0., .003, .03, .08])
+def test_closure_is_once_and_terminal_result_requires_manual_verification(status, width):
     c, state = closing_controller()
     assert c.step([0,0], False, True, state)["gripper"] is None
-    result = c.step([0,0], True, True, state, {"status": "succeeded", "width": .03})
-    assert result["phase"] == "held_unverified"
-    result = c.step([0,0], False, False, state)
-    assert result["phase"] == "held_unverified" and result["gripper"] is None
+    result = c.step([0,0], True, True, state,
+                    {"status": status, "error": "", "width": width, "width_age": 100.})
+    assert result["phase"] == "grasp_complete"
+    assert result["event"] == "gripper_action_finished_manual_verification"
+    assert result["gripper"] is None
+    held_pose = result["pose"].copy()
+    # Neither a stale/zero width nor later A/stick input causes a release,
+    # classification as success/empty, or a second grasp command.
+    for stick, a, enabled in [([1,0], False, True), ([1,0], True, True),
+                               ([0,0], False, False), ([1,0], True, False)]:
+        result = c.step(stick, a, enabled, state)
+        assert result["phase"] == "grasp_complete" and result["gripper"] is None
+        np.testing.assert_array_equal(result["pose"], held_pose)
 
 
-def test_input_reset_waits_for_cancel_terminal_before_open_and_new_a():
+@pytest.mark.parametrize("terminal, expected", [("cancelled", "capture_stopped"),
+    ("failed", "capture_stopped"), ("rejected", "capture_stopped"),
+    ("succeeded", "grasp_complete")])
+def test_input_reset_waits_for_cancel_terminal_without_open_or_new_capture(terminal, expected):
     c, state = closing_controller()
     result = c.step([0,0], False, False, state)
     assert result["phase"] == "waiting_cancel" and result["gripper"]["kind"] == "cancel"
     assert result["error"] == "input_not_ready"
-    assert c.step([0,0], True, True, state)["gripper"] is None
-    result = c.step([0,0], False, False, state, {"status": "cancelled"})
-    assert result["phase"] == "aborting_open" and result["gripper"]["kind"] == "open"
-    result = c.step([0,0], False, True, state, {"status": "succeeded"})
-    assert result["phase"] == "approach" and c.core.locked_index is None
+    for _ in range(4):
+        result = c.step([1,0], True, True, state)
+        assert result["phase"] == "waiting_cancel" and result["gripper"] is None
+    result = c.step([0,0], False, False, state, {"status": terminal, "error": ""})
+    assert result["phase"] == expected and result["gripper"] is None
+    for a in [False, True, False, True]:
+        result = c.step([1,0], a, True, state)
+        assert result["phase"] == expected and result["gripper"] is None
+        np.testing.assert_array_equal(result["pose"], state["pose"])
 
 
-def test_empty_retry_requires_completed_open_and_new_frame_and_same_ids():
-    c, state = closing_controller()
-    result = c.step([0,0], False, True, state, {"status": "failed", "error": ""})
-    assert result["phase"] == "opening"
-    with pytest.raises(RuntimeError): c.complete_retry(c.grasps, 25.)
-    result = c.step([0,0], False, True, state, {"status": "succeeded"})
-    assert result["phase"] == "waiting_for_vision" and c.retry_after == 20.
-    with pytest.raises(ValueError): c.complete_retry(c.grasps, 20.)
-    with pytest.raises(ValueError): c.complete_retry([grasp(key=99)], 21.)
-    c.complete_retry(c.grasps, 21.)
-    assert c.phase == "approach" and c.weights.tolist() == [1.]
-
-
-def test_empty_grasp_retry_preserves_custom_stick_speed():
+def test_unconfirmed_result_preserves_existing_core_and_custom_speed():
     c, state = closing_controller(stick_speed=.01)
-    c.step([0, 0], False, True, state, dict(status='failed', error=''))
-    c.step([0, 0], False, True, state, dict(status='succeeded'))
     old_core = c.core
-    c.complete_retry(c.grasps, 21.)
-    assert c.core is not old_core
+    result = c.step([0, 0], False, True, state, dict(status='failed', error=''))
+    assert result['phase'] == 'grasp_complete'
+    assert c.core is old_core
     assert c.core.approach_speed == .01
     assert c.core.capture_speed == .04
 
-@pytest.mark.parametrize("status,error", [("timeout", "late"),("rejected", "no"),("failed", "network failure")])
-def test_transport_errors_never_become_empty_grasps(status, error):
+
+@pytest.mark.parametrize("status,error", [("timeout", "late"), ("rejected", "no"),
+    ("failed", "network failure"), ("error", "inconsistent result"),
+    ("succeeded", "unexpected device error")])
+def test_gripper_errors_fault_without_release_or_retry(status, error):
     c, state = closing_controller()
     result = c.step([0,0], False, True, state, {"status": status, "error": error})
     assert result["phase"] == "fault" and result["gripper"] is None
+    assert result["error"] == error
+    result = c.step([1,0], True, True, state)
+    assert result["phase"] == "fault" and result["gripper"] is None
+
+
+@pytest.mark.parametrize("status,error", [("timeout", "late"),
+    ("failed", "network failure"), ("error", "lost cancellation"),
+    ("succeeded", "unexpected device error")])
+def test_unconfirmed_cancellation_faults_without_release(status, error):
+    c, state = closing_controller()
+    c.step([0,0], False, False, state)
+    result = c.step([0,0], False, True, state, {"status": status, "error": error})
+    assert result["phase"] == "fault" and result["gripper"] is None
+
+
+def test_input_reset_while_advancing_holds_without_open_and_latches_stop():
+    c = Controller([grasp()], [1.], [1,0,0])
+    state = {"pose": np.array([.36,.01,.32,0,0,0,1.])}
+    assert c.step([0,0], True, True, state)["phase"] == "advancing"
+    result = c.step([0,0], False, False, state)
+    assert result["phase"] == "capture_stopped" and result["gripper"] is None
+    assert result["error"] == "input_not_ready"
+    for a in [False, True, False, True]:
+        result = c.step([1,0], a, True, state)
+        assert result["phase"] == "capture_stopped" and result["gripper"] is None
+        np.testing.assert_array_equal(result["pose"], state["pose"])
 
 
 def test_capture_route_requires_measured_waypoints_in_original_order():
@@ -260,8 +293,11 @@ def test_stage_timeout_uses_eight_actual_seconds_when_loop_is_slow():
     assert c.step([0,0],False,True,state)["phase"] == "advancing"
     now[0] = 8.01
     result = c.step([0,0],False,True,state)
-    assert result["phase"] == "aborting_open" and result["error"] == "approach_timeout"
-    assert result["gripper"]["kind"] == "open"
+    assert result["phase"] == "capture_stopped" and result["error"] == "approach_timeout"
+    assert result["gripper"] is None
+    result = c.step([1,0], True, True, state)
+    assert result["phase"] == "capture_stopped" and result["gripper"] is None
+    np.testing.assert_array_equal(result["pose"], state["pose"])
 
 
 def test_measured_stage_completion_resets_the_wall_clock_deadline():

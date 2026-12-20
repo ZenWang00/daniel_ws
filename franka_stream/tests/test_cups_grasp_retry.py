@@ -134,7 +134,7 @@ class GraspRetryTests(unittest.TestCase):
         self.assertEqual(event['frame_id'], sample['frame']['frame_id'])
         self.assertGreaterEqual(event['elapsed_s'], 0.)
         self.assertIn('READY: feasible grasp set installed; attempt=1;', output.getvalue())
-        self.assertIn(f'frame={sample["frame"]["frame_id"]}; cups=1', output.getvalue())
+        self.assertIn(f'frame={sample["frame"]["frame_id"]}; objects=1', output.getvalue())
         self.experiment.robot.send_pose.assert_not_called()
 
     def test_cloud_infeasibility_waits_for_fresh_frame_and_can_be_cancelled(self):

@@ -39,7 +39,6 @@ class Controller:
         self.clock = clock
         self.stick_speed = validate_stick_speed(stick_speed)
         self.phase = "approach"
-        self.retry_after = None
         self.capture_state = None
         self.last_error = None
         self.hold_pose = None
@@ -54,26 +53,12 @@ class Controller:
 
     def _make_core(self, grasps):
         if len(grasps) != len(self.weights):
-            raise ValueError("Retry must retain every original cup and its semantic weight")
+            raise ValueError("Every grasp must have one semantic weight")
         self.grasps = list(grasps)
         self.core = CupPairControl(
             [g["pregrasp_pose_world"] for g in grasps],
             [g["close_pose_world"] for g in grasps], self.weights, self.camera_right,
             approach_speed=self.stick_speed)
-
-    def complete_retry(self, grasps, observation_time):
-        """Install one attempt from a *post-opening* camera frame, keeping weights."""
-        if self.phase != "waiting_for_vision":
-            raise RuntimeError("A new attempt is only accepted after an empty grasp and opening")
-        if (not np.isfinite(observation_time) or self.retry_after is None
-                or observation_time <= self.retry_after):
-            raise ValueError("Retry needs a camera frame captured after opening completed")
-        old_ids = [g.get("keypoint_index") for g in self.grasps]
-        if [g.get("keypoint_index") for g in grasps] != old_ids:
-            raise ValueError("Retry changed the original selected keypoint IDs/order")
-        self._make_core(grasps)
-        self.phase = "approach"
-        self.retry_after = None
 
     def _measure(self, measured):
         i = self.core.current_index
@@ -96,8 +81,8 @@ class Controller:
         self.core.cancel_capture()
         self._advance_steps = 0
         self._stage_started = None
-        self.phase = "waiting_cancel" if cancel else "aborting_open"
-        return self._result(measured, {"kind": "cancel"} if cancel else {"kind": "open", "width": .08},
+        self.phase = "waiting_cancel" if cancel else "capture_stopped"
+        return self._result(measured, {"kind": "cancel"} if cancel else None,
                             event="capture_aborted")
 
     def step(self, stick, a_pressed, enabled, snapshot, gripper_feedback=None):
@@ -178,35 +163,29 @@ class Controller:
         if self.phase in ("advancing", "closing") and not enabled:
             return self._abort(measured, "input_not_ready", cancel=self.phase == "closing")
         if self.phase == "waiting_cancel":
-            if status in ("cancelled", "succeeded", "rejected") or (status == "failed" and not feedback.get("error")):
-                self.phase = "aborting_open"
-                return self._result(self.hold_pose, {"kind": "open", "width": .08})
-            if status in ("error", "timeout", "failed"):
+            if status == "succeeded" and not feedback.get("error"):
+                self.phase = "grasp_complete"
+                self.last_error = None
+                return self._result(self.hold_pose, event="gripper_action_finished_manual_verification")
+            if status in ("cancelled", "rejected") or (status == "failed" and not feedback.get("error")):
+                self.phase = "capture_stopped"
+                return self._result(self.hold_pose, event="capture_stopped")
+            if status in ("error", "timeout", "failed", "succeeded"):
                 self.phase = "fault"
                 self.last_error = feedback.get("error") or "Gripper cancellation unconfirmed"
             return self._result(self.hold_pose)
-        if self.phase in ("closing", "opening", "aborting_open"):
+        if self.phase == "closing":
             if status == "pending":
                 return self._result(self.hold_pose)
-            if status == "succeeded":
-                if self.phase == "closing":
-                    self.phase = "held_unverified"
-                    return self._result(self.hold_pose, event="gripper_reported_grasp_identity_unverified")
-                if self.phase == "aborting_open":
-                    self.phase = "approach"
-                    return self._result(self.hold_pose)
-                self.phase = "waiting_for_vision"
-                self.retry_after = self.clock()
-                return self._result(self.hold_pose, event="retry_needs_fresh_observation")
-            # Only a definitive unsuccessful grasp, without a device/transport
-            # error, follows the original empty-grasp retry. Other outcomes stop.
-            if self.phase == "closing" and status == "failed" and not feedback.get("error"):
-                self.phase = "opening"
-                return self._result(self.hold_pose, {"kind": "open", "width": .08}, event="empty_grasp")
+            if status in ("succeeded", "failed") and not feedback.get("error"):
+                # A terminal command result does not establish whether an
+                # object is held. The operator judges; never release or retry.
+                self.phase = "grasp_complete"
+                return self._result(self.hold_pose, event="gripper_action_finished_manual_verification")
             self.phase = "fault"
             self.last_error = feedback.get("error") or f"Gripper action {status}"
             return self._result(self.hold_pose)
-        if self.phase in ("held_unverified", "success", "wrong_object", "fault", "waiting_for_vision"):
+        if self.phase in ("grasp_complete", "capture_stopped", "fault"):
             return self._result(self.hold_pose)
         if self.phase == "approach":
             pose, _ = self.core.step(u if enabled else (0., 0.), measured, self.period)

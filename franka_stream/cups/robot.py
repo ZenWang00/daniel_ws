@@ -349,7 +349,8 @@ class Robot:
                         status, error = "failed", result.error
                     else:
                         status, error = "error", result.error or "Inconsistent gripper terminal result"
-                    handle.terminal = {"status": status, "error": error, "ros_status": response.status}
+                    handle.terminal = {"status": status, "error": error, "ros_status": response.status,
+                                       "action_success": bool(result.success)}
                 if handle.terminal is None:
                     if not handle.cancel_requested and self.clock() - handle.sent_at > 10.:
                         handle.cancel_requested, handle.cancel_at = True, self.clock()
