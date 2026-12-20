@@ -20,7 +20,7 @@ def observations(count=2, floors=True):
         points.extend(center+[.04*np.cos(a), .04*np.sin(a), 0.] for a in np.arange(4)*np.pi/2)
         points.append(center-[0., 0., .08])
         cups.append(dict(object_name=f'cup_{i+1:02d}', mask_id=10+i,
-                         opening_keypoint_ids=keys, floor_keypoint_id=floor if floors else None,
+                         mouth_keypoint_ids=keys, floor_keypoint_ids=[floor],
                          weight=(i+1)/(count*(count+1)/2)))
     roles = dict(tube=dict(mask_id=0, grasp_keypoint_id=0, axis_from_keypoint_id=1,
                           axis_toward_tip_keypoint_id=2, top_keypoint_id=3, tip_keypoint_id=4), cups=cups)
@@ -30,7 +30,7 @@ def observations(count=2, floors=True):
 
 def fixture(count=2, floors=True):
     roles, ids, points, pose = observations(count, floors)
-    scene = build_scene(roles, ids, points, pose, [1., 0., 0.], {'tube_radius_m': .004})
+    scene = build_scene(roles, ids, points, pose, [1., 0., 0.], {})
     scene.update(frame_id=30, captured_at=10., paired_robot_received_at=10.)
     c = InsertionControl(scene, [0., -.7, .02], [.85, .7, .9], .14)
     return c, roles, ids, points, pose
@@ -147,17 +147,21 @@ def test_tube_occlusion_uses_original_explicit_manual_fk_not_fake_visual_points(
     assert not np.array_equal(result['pose'], pose)
 
 
-def test_never_observed_tip_is_not_marked_as_seen_or_moved():
+def test_nullable_endpoint_roles_use_same_observed_axis_bindings_in_scene_and_packet():
     roles, ids, points, pose = observations()
-    hidden = points.copy(); hidden[4] = np.nan
-    scene = build_scene(roles, ids, hidden, pose, [1, 0, 0],
-                        {'tube_radius_m': .004, 'tube_length_m': .16})
+    roles['tube'].update(tip_keypoint_id=None, top_keypoint_id=None)
+    points[3:5] = np.nan
+    scene = build_scene(roles, ids, points, pose, [1, 0, 0])
     c = InsertionControl(scene, [0, -.7, .02], [.85, .7, .9])
-    result = c.step([1, 0], .02, pose, points=hidden, ids=ids,
+    result = c.step([0, 0], .02, pose, points=points, ids=ids,
                     frame_metadata=metadata(31), paired_pose=pose)
-    assert not c.core._seen_tip
-    np.testing.assert_array_equal(result['pose'], pose)
-    assert result['controller_status'] == 'HOLD'
+    assert scene['tube_landmark_bindings']['tip']['role_source'] == 'axis_reference_fallback'
+    np.testing.assert_array_equal(scene['stem_bottom'], points[2])
+    tip = result['observation']['flowers']['tube_01']['tip']
+    np.testing.assert_array_equal(tip['xyz'], points[2])
+    assert tip['source'] == 'rgbd' and tip['role_source'] == 'axis_reference_fallback'
+    assert c.core.u is not None
+    assert not result['observation']['semantic_role_verified']
 
 
 def test_occluded_floor_uses_only_previously_observed_static_floor_with_reobserved_rim():
@@ -176,22 +180,6 @@ def test_occluded_floor_uses_only_previously_observed_static_floor_with_reobserv
                     frame_metadata=metadata(32), paired_pose=pose)
     assert result['observation']['vases']['cup_01']['floor']['source'] == 'unknown'
 
-
-def test_unknown_floor_is_allowed_at_setup_but_cannot_authorize_downward_insertion():
-    c, _, ids, points, pose = fixture(1, floors=False)
-    assert c.scene['cup_inner_depths_m'] == [None]
-    assert c.scene['bases'][0][2] is None
-    step(c, ids, points, pose, 31)
-    depth_limited = False
-    for index in range(32, 160):
-        delta = c.mouths[0, :2]-c.core.u
-        stick = c.core.table_mapping.T @ (delta/max(np.linalg.norm(delta), 1e-12))
-        result = step(c, ids, points, pose, index, stick)
-        pose = result['pose']
-        depth_limited |= bool(result['warning'])
-    assert c.core.result != 'PASS'
-    assert c.core.tip_command[2] >= c.mouths[0, 2]+.027-1e-6
-    assert depth_limited
 
 
 def test_real_adapter_executes_original_insertion_and_vertical_withdrawal_from_fresh_frames():
@@ -226,14 +214,15 @@ def test_real_adapter_executes_original_insertion_and_vertical_withdrawal_from_f
     assert c.core.tip_command[2] > c.mouths[0, 2]+.02
 
 
-def test_geometry_conflicts_are_not_relabelled_as_occlusion_and_reused():
+def test_functional_floor_is_not_rejected_for_height_order_or_xy_offset():
     c, _, ids, points, pose = fixture()
-    before = c.pose.copy()
-    invalid = points.copy(); invalid[9, 2] = .1
-    result = c.step([1, 0], .02, pose, points=invalid, ids=ids,
+    changed = points.copy(); changed[9] = [.52, -.17, .121]
+    result = c.step([0, 0], .02, pose, points=changed, ids=ids,
                     frame_metadata=metadata(31), paired_pose=pose)
-    assert not result['frame_consumed'] and 'contradicts' in result['warning']
-    np.testing.assert_array_equal(c.pose, before)
+    assert result['frame_consumed']
+    np.testing.assert_array_equal(result['observation']['vases']['cup_01']['floor']['xyz'], changed[9])
+    assert not result['observation']['vases']['cup_01']['floor']['semantic_role_verified']
+    assert 'front_rim' not in result['observation']['vases']['cup_01']
 
 
 def test_large_measured_lag_preserves_hardware_adapter_stop():
@@ -256,7 +245,7 @@ def cached_floor_handoff():
 
 def test_floor_observed_before_grasp_survives_occluded_handoff_with_original_provenance():
     scene, ids, points, hidden, pose = cached_floor_handoff()
-    assert scene['floor_sources'] == ['previously_measured_inner_depth']
+    assert scene['floor_sources'] == ['cached_keypoint_estimate']
     c = InsertionControl(scene, [0, -.7, .02], [.85, .7, .9])
     result = c.step([0, 0], .02, pose, points=hidden, ids=ids,
                     frame_metadata=metadata(31), paired_pose=pose)
@@ -277,14 +266,12 @@ def test_floor_observed_before_grasp_survives_occluded_handoff_with_original_pro
     np.testing.assert_allclose(floor['xyz'], current[9])
 
 
-def test_numeric_depth_without_original_floor_observation_cannot_create_rgbd_cache():
+def test_numeric_depth_without_keypoint_observation_cannot_create_geometry():
     scene, ids, points, hidden, pose = cached_floor_handoff()
-    scene['geometry'].pop('observed_floor_cache')
-    c = InsertionControl(scene, [0, -.7, .02], [.85, .7, .9])
-    result = c.step([0, 0], .02, pose, points=hidden, ids=ids,
-                    frame_metadata=metadata(31), paired_pose=pose)
-    assert c.static_floors == {}
-    assert result['observation']['vases']['cup_01']['floor']['source'] == 'unknown'
+    geometry = deepcopy(scene['geometry'])
+    geometry.pop('observed_floor_cache')
+    with pytest.raises(ValueError, match='not visible'):
+        build_scene(scene['roles'], ids, hidden, pose, [1, 0, 0], geometry)
 
 
 def test_moved_cup_at_handoff_does_not_reuse_old_floor_coordinates():
@@ -298,10 +285,68 @@ def test_moved_cup_at_handoff_does_not_reuse_old_floor_coordinates():
     {'frame': 31}, {'frame': True}, {'frame': 0}, {'captured_at': 11.},
     {'captured_at': float('nan')}, {'captured_at': -1.}, {'captured_at': 10.},
     {'frame': 30, 'captured_at': 3.}, {'xyz': [0., 0.]}, {'rim': [0., float('nan'), .08]},
-    {'xyz': [.5, -.15, .07]},
 ])
 def test_invalid_or_future_floor_cache_cannot_authorize_insertion(change):
     scene, _, _, _, _ = cached_floor_handoff()
     scene['geometry']['observed_floor_cache']['cup_01'].update(change)
     with pytest.raises(ValueError, match='Observed floor cache'):
         InsertionControl(scene, [0, -.7, .02], [.85, .7, .9])
+
+
+def test_functional_landmarks_accept_one_point_and_nonphysical_41mm_height_order():
+    roles, ids, points, pose = observations(1)
+    roles['cups'][0].update(mouth_keypoint_ids=[5], floor_keypoint_ids=[6])
+    points[5] = [.41, -.17, .10]
+    points[6] = [.43, -.13, .141]
+    scene = build_scene(roles, ids, points, pose, [1, 0, 0])
+    np.testing.assert_array_equal(scene['mouths'][0], points[5])
+    np.testing.assert_array_equal(scene['bases'][0], points[6])
+    assert scene['floor_sources'] == ['keypoint_estimate']
+    assert scene['tube_radius_m'] is None
+    assert not scene['semantic_role_verified']
+    assert scene['geometry_policy'] == 'functional_keypoint_estimate'
+    assert 'rim_fits' not in scene
+
+
+def test_noncircular_nonhorizontal_multiple_points_use_full_xyz_mean():
+    roles, ids, points, pose = observations(1)
+    roles['cups'][0].update(mouth_keypoint_ids=[5, 6, 7], floor_keypoint_ids=[6, 8])
+    points[5:9] = [[.40, -.1, .05], [.43, -.12, .13], [.49, -.08, .10], [.53, -.05, .19]]
+    scene = build_scene(roles, ids, points, pose, [1, 0, 0])
+    np.testing.assert_allclose(scene['mouths'][0], points[[5, 6, 7]].mean(axis=0))
+    np.testing.assert_allclose(scene['bases'][0], points[[6, 8]].mean(axis=0))
+    assert scene['landmark_bindings'][0]['method'] == 'arithmetic_mean_xyz'
+    c = InsertionControl(scene, [0, -.7, .02], [.85, .7, .9])
+    result = c.step([0, 0], .02, pose, ids=ids, points=points,
+                    frame_metadata=metadata(31), paired_pose=pose)
+    np.testing.assert_allclose(result['observation']['vases']['cup_01']['rim']['xyz'], points[[5, 6, 7]].mean(axis=0))
+    np.testing.assert_allclose(result['observation']['vases']['cup_01']['floor']['xyz'], points[[6, 8]].mean(axis=0))
+
+
+def test_mouth_and_floor_may_use_same_keypoints_without_shape_certification():
+    roles, ids, points, pose = observations(1)
+    roles['cups'][0].update(mouth_keypoint_ids=[5, 6], floor_keypoint_ids=[5, 6])
+    scene = build_scene(roles, ids, points, pose, [1, 0, 0])
+    np.testing.assert_array_equal(scene['mouths'], scene['bases'])
+
+
+@pytest.mark.parametrize('mutation', ['nonfinite', 'absent', 'empty', 'zero_axis'])
+def test_functional_geometry_still_rejects_missing_invalid_or_degenerate_input(mutation):
+    roles, ids, points, pose = observations(1)
+    if mutation == 'nonfinite': points[5] = np.nan
+    if mutation == 'absent': roles['cups'][0]['floor_keypoint_ids'] = [12345]
+    if mutation == 'empty': roles['cups'][0]['mouth_keypoint_ids'] = []
+    if mutation == 'zero_axis': points[3] = points[4]
+    with pytest.raises(ValueError):
+        build_scene(roles, ids, points, pose, [1, 0, 0])
+
+
+def test_short_nonzero_axis_is_accepted_without_physical_length_gate():
+    roles, ids, points, pose = observations(1)
+    points[3] = points[4]+[0, 0, .005]
+    scene = build_scene(roles, ids, points, pose, [1, 0, 0])
+    assert scene['tube_length_m'] == pytest.approx(.005)
+    c = InsertionControl(scene, [0, -.7, .02], [.85, .7, .9])
+    result = c.step([0, 0], .02, pose, ids=ids, points=points,
+                    frame_metadata=metadata(31), paired_pose=pose)
+    assert result['frame_consumed'] and c.core.u is not None

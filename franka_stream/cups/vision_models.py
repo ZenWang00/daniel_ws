@@ -269,6 +269,9 @@ def _robust_position(xyz):
 class VisionModels:
     def __init__(self, config):
         self.config = config
+        self.validate_multi_site_geometry = config.get("validate_multi_site_geometry", True)
+        if type(self.validate_multi_site_geometry) is not bool:
+            raise ValueError("validate_multi_site_geometry must be a boolean")
         self.visual_tracking = True
         self.device = torch.device(os.getenv("REKEP_VISION_DEVICE") or config["device"])
         # Leave cores for the runtime, gamepad polling and GraspNet service.
@@ -482,7 +485,8 @@ class VisionModels:
             measured = np.linalg.norm(observed[:, None] - observed[None, :], axis=-1)
             reference = self.initial_site_distances[np.ix_(group, group)]
             tolerance = np.maximum(.008, .2 * reference)
-            if np.any(pairs & (np.abs(measured - reference) > tolerance)):
+            if (self.validate_multi_site_geometry
+                    and np.any(pairs & (np.abs(measured - reference) > tolerance))):
                 # Do not present collapsed/swapped anchors as usable insertion
                 # geometry, or feed the rejected observation into later seeds.
                 self.raw_points[group] = np.nan
@@ -490,6 +494,8 @@ class VisionModels:
                 for site in group:
                     self.history[site].clear()
             else:
+                # Functional landmark experiments retain the current local
+                # RGB-D estimate without certifying a rigid object shape.
                 self.last_sites[group[finite]] = observed[finite]
 
 

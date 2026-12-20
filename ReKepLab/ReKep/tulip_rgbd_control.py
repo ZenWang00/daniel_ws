@@ -124,7 +124,7 @@ class RGBDTulipControl:
     def __init__(self, previous_command, camera_right_world, workspace, vase_weights, only_pickup=False, *,
                  held_color, wait_for_reacquisition=False, manual_occlusion=False, stick_speed_mps=PLANNED_STICK_SPEED_MPS,
                  vase_ids=None, start_from_support=True, check_grasp=True, yaw_offsets_deg=None,
-                 require_observed_floor=False, allow_frame_gaps=False):
+                 require_observed_floor=False, allow_frame_gaps=False, min_axis_length_m=.02):
         if not isinstance(held_color, str) or not held_color:
             raise ValueError("Expected the selected held-object identity")
         self.held_color = held_color
@@ -136,6 +136,9 @@ class RGBDTulipControl:
         self.check_grasp = bool(check_grasp)
         self.require_observed_floor = bool(require_observed_floor)
         self.allow_frame_gaps = bool(allow_frame_gaps)
+        if not np.isfinite(min_axis_length_m) or min_axis_length_m <= 0.:
+            raise ValueError("Expected a positive finite axis-length threshold")
+        self.min_axis_length_m = float(min_axis_length_m)
         if only_pickup and not self.start_from_support:
             raise ValueError("Pickup-only mode requires the original support stage")
         if yaw_offsets_deg is None:
@@ -274,7 +277,7 @@ class RGBDTulipControl:
 
     def _initialize(self, tip, top, tcp):
         axis = top-tip
-        if (self.start_from_support and axis[2] <= 0.) or np.linalg.norm(axis) < .02:
+        if (self.start_from_support and axis[2] <= 0.) or np.linalg.norm(axis) < self.min_axis_length_m:
             raise Unobserved("held stem axis unresolved")
         wrist = Rotation.from_quat(tcp[3:])
         axis /= np.linalg.norm(axis)
@@ -478,9 +481,12 @@ class RGBDTulipControl:
                                 flower=self.held_color, vase=self.vase_ids[self.active],
                                 floor_source=floor["tip_gap"].get("floor_source",floor["source"]),
                                 floor_observed_frame=floor["tip_gap"].get("floor_observed_frame"))
+                if pkt.get("semantic_role_verified") is False:
+                    evidence["semantic_role_verified"] = False
             self._mark(kind, pkt, seconds=1., **evidence)
             if kind in ("final", "pickup_hold"):
-                self.result = self.status = "PASS"
+                self.result = self.status = ("TARGET_REACHED" if kind == "final" and
+                    pkt.get("semantic_role_verified") is False else "PASS")
         elif kind is None:
             self._window.clear()
 
@@ -546,7 +552,14 @@ class RGBDTulipControl:
             if gap <= FLOOR_GAP+TOLERANCE or close_target:
                 if paired is None:
                     raise Occluded("当前帧没有所持花尖与可见瓶内底的配对间隙")
-                if paired[1][0] < FLOOR_GAP-TOLERANCE or paired[1][1] > FLOOR_GAP+TOLERANCE:
+                if pkt.get("semantic_role_verified") is False:
+                    # A model-labelled RGB-D point defines a nominal reference,
+                    # not an independently certified physical inner floor. Keep
+                    # its full uncertainty in the final evidence; reaching this
+                    # reference is labelled TARGET_REACHED, never physical PASS.
+                    if abs(gap-FLOOR_GAP) > TOLERANCE:
+                        raise Occluded("功能关键点名义间隙尚未到达17至27毫米参考范围")
+                elif paired[1][0] < FLOOR_GAP-TOLERANCE or paired[1][1] > FLOOR_GAP+TOLERANCE:
                     raise Occluded("当前花尖至瓶内底的间隙区间未完全落在17至27毫米内")
                 return "final"
             return None

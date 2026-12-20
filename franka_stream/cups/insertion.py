@@ -15,7 +15,6 @@ _ROOT = str(Path(__file__).resolve().parents[2])
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 from ReKepLab.ReKep.tulip_rgbd_control import RGBDTulipControl
-from pencil_mugs_geometry import circle_from_rim
 
 DEFAULT_INSERTION_SPEED = .005
 SOURCE_COMMIT = "7f1d398"
@@ -56,99 +55,100 @@ def _positive(value, name, maximum=1.):
     return float(value)
 
 
-def _openings(cups, by_id):
-    if not isinstance(cups, list) or not cups:
-        raise ValueError("At least one insertion cup is required")
-    names = [cup["object_name"] for cup in cups]
-    if len(set(names)) != len(names):
-        raise ValueError("Insertion cup identities must be distinct")
-    records = []
-    for cup in cups:
-        keys = cup["opening_keypoint_ids"]
-        if len(keys) < 3 or len(set(keys)) != len(keys):
-            raise ValueError("Each opening needs at least three distinct rim keypoints")
-        records.append(circle_from_rim([_observed(by_id, key) for key in keys]))
-    return np.array([record["center_base_m"] for record in records]), records
+def _landmark_keys(by_id, keys):
+    if (not isinstance(keys, list) or not keys or any(type(key) is not int for key in keys)
+            or len(set(keys)) != len(keys)):
+        raise ValueError('A functional landmark requires one or more distinct existing keypoint IDs')
+    if any(key not in by_id for key in keys):
+        raise ValueError('A functional landmark ID is absent from the tracked observation')
+
+
+def _landmark_mean(by_id, keys):
+    _landmark_keys(by_id, keys)
+    return np.mean([_observed(by_id, key) for key in keys], axis=0)
+
+
+def _tube_bindings(tube):
+    tip = tube.get('tip_keypoint_id')
+    top = tube.get('top_keypoint_id')
+    return dict(
+        tip=dict(keypoint_id=tube['axis_toward_tip_keypoint_id'] if tip is None else tip,
+                 role_source='axis_reference_fallback' if tip is None else 'selected_endpoint_reference'),
+        top=dict(keypoint_id=tube['axis_from_keypoint_id'] if top is None else top,
+                 role_source='axis_reference_fallback' if top is None else 'selected_endpoint_reference'))
 
 
 def build_scene(roles, ids, points, measured_pose, camera_right, geometry=None):
-    """Bind visible tube ends and opening geometry without inventing an inner floor."""
+    """Bind the VLM-selected functional keypoints, without physical shape certification."""
     geometry = deepcopy(geometry or {})
-    radius = _positive(geometry.get("tube_radius_m"), "tube_radius_m", .1)
     pose = _pose(measured_pose)
     by_id = _point_map(ids, points)
-    tube = roles["tube"]
-    bottom = _optional_point(by_id, tube.get("tip_keypoint_id"))
-    observed_top = _optional_point(by_id, tube.get("top_keypoint_id"))
-    if bottom is not None and observed_top is not None:
-        axis = observed_top-bottom
-        length = float(np.linalg.norm(axis))
-        length_source = "observed_end_separation"
-    else:
-        shaft_bottom = _observed(by_id, tube["axis_toward_tip_keypoint_id"])
-        shaft_top = _observed(by_id, tube["axis_from_keypoint_id"])
-        axis = shaft_top-shaft_bottom
-        length = geometry.get("tube_length_m")
-        length_source = "previously_measured_tube_length"
-    if np.linalg.norm(axis) < .04:
-        raise ValueError("Observed tube axis requires two points at least 4 cm apart")
-    axis /= np.linalg.norm(axis)
-    length = _positive(length, "tube_length_m (hidden end requires a previous measurement)", 1.)
-    if length <= .04:
-        raise ValueError("Tube length must exceed 4 cm")
-    if bottom is None:
-        if observed_top is None:
-            raise ValueError("Tube physical ends are not visible; cannot bind a held tube to the EE")
-        bottom = observed_top-length*axis
-        tip_source = "visible_opposite_end_plus_measured_length"
-    else:
-        tip_source = "observed_insertion_end"
-    top = bottom+length*axis
-    mouths, fits = _openings(roles["cups"], by_id)
-    if any(fit["radius_m"] <= 2.*radius+.012 for fit in fits):
-        raise ValueError("Cup aperture is too narrow for tube radius uncertainty plus the original 12 mm alignment tolerance")
-    depths = geometry.get("cup_inner_depths_m")
-    if depths is not None and (not isinstance(depths, list) or len(depths) != len(mouths)):
-        raise ValueError("cup_inner_depths_m must match the stable cup order")
-    bases, measured_depths, floor_sources = [], [], []
-    for index, cup in enumerate(roles['cups']):
-        floor = _optional_point(by_id, cup.get('floor_keypoint_id'))
-        if floor is not None:
-            depth, source = float(mouths[index, 2]-floor[2]), 'observed_inner_floor'
-        elif depths is not None and depths[index] is not None:
-            depth, source = _positive(depths[index], 'cup inner depth', .5), 'previously_measured_inner_depth'
-        else:
-            depth, source = None, 'unknown'
-        if depth is not None and not .022 < depth <= .5:
-            raise ValueError('Cup inner depth must exceed the original 22 mm floor clearance')
-        bases.append([float(mouths[index, 0]), float(mouths[index, 1]),
-                      None if depth is None else float(mouths[index, 2]-depth)])
-        measured_depths.append(depth)
-        floor_sources.append(source)
+    tube = roles['tube']
+    bindings = _tube_bindings(tube)
+    bottom = _observed(by_id, bindings['tip']['keypoint_id'])
+    top = _observed(by_id, bindings['top']['keypoint_id'])
+    span = float(np.linalg.norm(top-bottom))
+    if span <= 1e-9:
+        raise ValueError('Tube reference axis must be nonzero')
+    cups = roles['cups']
+    if not isinstance(cups, list) or not cups:
+        raise ValueError('At least one insertion target is required')
+    names = [cup['object_name'] for cup in cups]
+    if len(set(names)) != len(names):
+        raise ValueError('Insertion target identities must be distinct')
+    mouths, bases, floor_sources, landmark_bindings = [], [], [], []
+    cache = geometry.get('observed_floor_cache', {})
+    for cup in cups:
+        _landmark_keys(by_id, cup['floor_keypoint_ids'])
+        mouth = _landmark_mean(by_id, cup['mouth_keypoint_ids'])
+        try:
+            floor = _landmark_mean(by_id, cup['floor_keypoint_ids'])
+            floor_source = 'keypoint_estimate'
+        except ValueError:
+            # Preserve an actual old landmark only when the current object
+            # location still matches; scalar depth values never create XYZ.
+            prior = cache.get(cup['object_name']) if isinstance(cache, dict) else None
+            if prior is None:
+                raise
+            old_mouth, old_floor = np.asarray(prior['rim'], dtype=float), np.asarray(prior['xyz'], dtype=float)
+            if (old_mouth.shape != (3,) or old_floor.shape != (3,)
+                    or not np.isfinite(old_mouth).all() or not np.isfinite(old_floor).all()
+                    or np.linalg.norm(mouth-old_mouth) > .005):
+                raise ValueError('Current target landmark does not match its cached observation')
+            floor, floor_source = old_floor, 'cached_keypoint_estimate'
+        mouths.append(mouth.tolist())
+        bases.append(floor.tolist())
+        floor_sources.append(floor_source)
+        landmark_bindings.append(dict(object_name=cup['object_name'],
+            mouth_keypoint_ids=list(cup['mouth_keypoint_ids']),
+            floor_keypoint_ids=list(cup['floor_keypoint_ids']), method='arithmetic_mean_xyz',
+            semantic_role_verified=False))
     right = np.asarray(camera_right, dtype=float)
     if right.shape != (3,) or not np.isfinite(right).all() or np.linalg.norm(right[:2]) < 1e-8:
-        raise ValueError("Insertion joystick mapping needs a finite horizontal camera-right axis")
+        raise ValueError('Insertion joystick mapping needs a finite horizontal camera-right axis')
     rotation = Rotation.from_quat(pose[3:])
-    tube_ids = list(dict.fromkeys([tube["axis_from_keypoint_id"], tube["axis_toward_tip_keypoint_id"],
-                                  tube["grasp_keypoint_id"], tube.get("tip_keypoint_id"), tube.get("top_keypoint_id")]))
+    tube_ids = list(dict.fromkeys([tube['axis_from_keypoint_id'], tube['axis_toward_tip_keypoint_id'],
+                                  tube['grasp_keypoint_id'], bindings['tip']['keypoint_id'], bindings['top']['keypoint_id']]))
     observed_tube = {str(key): rotation.inv().apply(by_id[key]-pose[:3]).tolist()
                      for key in tube_ids if type(key) is int and key in by_id and np.isfinite(by_id[key]).all()}
     local_ends = rotation.inv().apply(np.array([bottom, top])-pose[:3])
     sigma = _positive(geometry.get('keypoint_sigma_m', .002), 'keypoint_sigma_m', .02)
     return dict(controller=CONTROLLER, source_commit=SOURCE_COMMIT,
                 stem_bottom=bottom.tolist(), stem_top=top.tolist(), tcp_pose=pose.tolist(),
-                mouths=mouths.tolist(), bases=bases, camera_right_world=right.tolist(),
+                mouths=mouths, bases=bases, camera_right_world=right.tolist(),
                 tracked_ids=list(ids), roles=deepcopy(roles), tube_in_ee_m=observed_tube,
                 tube_ends_in_ee_m=local_ends.tolist(), stem_bottom_in_ee_m=local_ends[0].tolist(),
-                stem_top_in_ee_m=local_ends[1].tolist(), cups=deepcopy(roles['cups']), rim_fits=fits,
-                tube_radius_m=radius, tube_length_m=length,
-                cup_inner_depths_m=measured_depths, floor_sources=floor_sources,
-                tip_source=tip_source, length_source=length_source,
+                stem_top_in_ee_m=local_ends[1].tolist(), cups=deepcopy(cups),
+                tube_landmark_bindings=bindings, landmark_bindings=landmark_bindings,
+                tube_radius_m=None, tube_length_m=span, tube_length_semantics='reference_point_separation',
+                cup_inner_depths_m=[float(np.asarray(m)[2]-np.asarray(b)[2]) for m,b in zip(mouths,bases)],
+                floor_sources=floor_sources, tip_source=bindings['tip']['role_source'],
+                length_source='selected_reference_separation_not_physical_dimension',
                 keypoint_sigma_m=sigma, uncertainty_source='configured_estimate_not_independent_accuracy_validation',
-                point_semantics='Physical end surface reference; not an exact centerline. Radius bounds visible extent uncertainty.',
-                insertion_target=dict(mode='observed_floor_required_before_descent', floor_clearance_m=.022,
-                                      base_is_measured_floor=all(d is not None for d in measured_depths),
-                                      anchor_is_exact_centerline=False),
+                point_semantics='VLM-selected functional keypoints; physical endpoint/mouth/floor roles are not certified',
+                geometry_policy='functional_keypoint_estimate', semantic_role_verified=False,
+                insertion_target=dict(mode='functional_keypoint_estimate', floor_clearance_m=.022,
+                                      base_is_measured_floor=False, anchor_is_exact_centerline=False),
                 physical_contacts_measured=False, start_from_support=False, check_grasp=False,
                 grasp_verification='operator_observation', grasp_release_automatic=False, requires_lb=False,
                 geometry=geometry)
@@ -171,7 +171,7 @@ class InsertionControl:
         self.ids = list(scene['tracked_ids'])
         self.mouths = np.array(scene['mouths'], dtype=float)
         self.bases = np.array(scene['bases'], dtype=float)
-        self.last_rim_fits = deepcopy(scene['rim_fits'])
+        self.landmark_bindings = deepcopy(scene['landmark_bindings'])
         self.visual_warning = None
         self.last_packet = None
         self.last_frame = self.last_stamp = None
@@ -183,7 +183,7 @@ class InsertionControl:
             held_color='tube_01', vase_ids=[cup['object_name'] for cup in scene['cups']],
             wait_for_reacquisition=True, manual_occlusion=True, stick_speed_mps=float(speed),
             start_from_support=False, check_grasp=False, yaw_offsets_deg=np.zeros(len(self.mouths)),
-            require_observed_floor=True, allow_frame_gaps=True)
+            require_observed_floor=True, allow_frame_gaps=True, min_axis_length_m=1e-8)
         self._load_observed_floor_cache(scene)
         # A floor directly observed in the handoff frame supersedes older
         # observations. A numeric inner-depth override is never an RGB-D cache.
@@ -191,7 +191,7 @@ class InsertionControl:
         if (type(frame) is int and frame >= 1 and type(captured_at) in (int, float)
                 and np.isfinite(captured_at) and captured_at >= 0.):
             for index, cup in enumerate(scene['cups']):
-                if scene['floor_sources'][index] == 'observed_inner_floor':
+                if scene['floor_sources'][index] == 'keypoint_estimate':
                     self.static_floors[cup['object_name']] = dict(
                         xyz=self.bases[index].copy(), frame=frame, rim=self.mouths[index].copy(),
                         captured_at=float(captured_at))
@@ -210,7 +210,7 @@ class InsertionControl:
             frame, stamp = item['frame'], item['captured_at']
             handoff_frame, handoff_stamp = scene.get('frame_id'), scene.get('captured_at')
             if (xyz.shape != (3,) or rim.shape != (3,) or not np.isfinite(xyz).all()
-                    or not np.isfinite(rim).all() or not .022 < rim[2]-xyz[2] <= .5):
+                    or not np.isfinite(rim).all()):
                 raise ValueError('Observed floor cache has invalid measured floor/rim geometry')
             if (type(frame) is not int or frame < 1 or type(handoff_frame) is not int
                     or handoff_frame < frame or type(stamp) not in (int, float)
@@ -254,63 +254,59 @@ class InsertionControl:
         if not 0. <= now-stamp <= .25 or abs(paired_stamp-stamp) > .05:
             raise ValueError('Insertion RGB-D/EE observation is stale or not paired within 50 ms')
         paired_pose = _pose(paired_pose)
-        tube = self.roles['tube']
-        tip = _optional_point(by_id, tube.get('tip_keypoint_id'))
-        top = _optional_point(by_id, tube.get('top_keypoint_id'))
-        flower = dict(tip=self._site(tip), top=self._site(top),
+        bindings = self.scene['tube_landmark_bindings']
+        tip = _optional_point(by_id, bindings['tip']['keypoint_id'])
+        top = _optional_point(by_id, bindings['top']['keypoint_id'])
+        flower = dict(tip=self._site(tip, role_source=bindings['tip']['role_source']),
+                      top=self._site(top, role_source=bindings['top']['role_source']),
                       lowest=self._site(None), visual_support=top is not None,
-                      visible_extent_valid=False)
+                      visible_extent_valid=False, semantic_role_verified=False,
+                      geometry_policy='functional_keypoint_estimate')
         if tip is not None and top is not None:
-            axis = top-tip
-            if np.linalg.norm(axis) < .04:
-                raise ValueError('Visible physical tube endpoints collapsed')
-            axis /= np.linalg.norm(axis)
+            if np.linalg.norm(top-tip) <= 1e-9:
+                raise ValueError('Tube reference axis must be nonzero')
             low = (tip if tip[2] <= top[2] else top).copy()
-            low[2] -= 2.*self.scene['tube_radius_m']*np.linalg.norm(axis[:2])
             flower.update(lowest=self._site(low, source='rgbd_extent_estimate',
+                                           method='endpoint_lowest', semantic_role_verified=False,
                                            sigma_z_m=self.scene['keypoint_sigma_m']),
                           visible_extent_valid=True)
         packet = dict(frame_valid=True, frame_index=index, frame_time_s=stamp,
                       control_time_s=now, flowers={'tube_01': flower}, vases={}, relative_depth={},
                       paired_robot_received_at=paired_stamp, paired_tcp_pose=paired_pose.tolist(),
                       uncertainty_source=self.scene['uncertainty_source'],
-                      physical_contacts_measured=False, grasp_identity_verified=False)
+                      physical_contacts_measured=False, grasp_identity_verified=False,
+                      semantic_role_verified=False, geometry_policy='functional_keypoint_estimate')
         sigma = self.scene['keypoint_sigma_m']
         for slot, cup in enumerate(self.scene['cups']):
             name = cup['object_name']
-            rim_points = [_optional_point(by_id, key) for key in cup['opening_keypoint_ids']]
-            if any(point is None for point in rim_points):
+            try:
+                center = _landmark_mean(by_id, cup['mouth_keypoint_ids'])
+            except ValueError:
                 packet['vases'][name] = dict(rim=self._site(None), floor=self._site(None))
                 continue
-            rim = np.array(rim_points)
-            fit = circle_from_rim(rim)
-            center = np.array(fit['center_base_m'])
-            if fit['radius_m'] <= 2.*self.scene['tube_radius_m']+.012:
-                raise ValueError('Observed cup opening no longer supports tube clearance')
             self.mouths[slot] = center
-            self.last_rim_fits[slot] = fit
-            vase = dict(rim=self._site(center, fit_residual_m=fit['max_residual_m']),
-                        front_rim=self._site(rim[0]), floor=self._site(None))
-            floor = _optional_point(by_id, cup.get('floor_keypoint_id'))
+            vase = dict(rim=self._site(center, method='arithmetic_mean_xyz',
+                                      keypoint_ids=list(cup['mouth_keypoint_ids']),
+                                      semantic_role_verified=False), floor=self._site(None),
+                        geometry_policy='functional_keypoint_estimate', semantic_role_verified=False)
+            try:
+                floor = _landmark_mean(by_id, cup['floor_keypoint_ids'])
+            except ValueError:
+                floor = None
             if floor is not None:
-                if not .022 < center[2]-floor[2] <= .5:
-                    raise ValueError('Observed cup floor contradicts its rim/depth geometry')
-                vase['floor'] = self._site(floor, age_frames=0)
+                vase['floor'] = self._site(floor, age_frames=0, method='arithmetic_mean_xyz',
+                                           keypoint_ids=list(cup['floor_keypoint_ids']),
+                                           semantic_role_verified=False)
                 self.static_floors[name] = dict(xyz=floor.copy(), frame=index, rim=center.copy(),
                                                captured_at=stamp)
             elif name in self.static_floors:
                 prior = self.static_floors[name]
-                # An unobserved floor is reusable only while its observed rim
-                # agrees with the original fixture location; never translate it.
                 if np.linalg.norm(center-prior['rim']) <= .005:
                     floor = prior['xyz'].copy()
                     vase['floor'] = self._site(floor, source='static_rgbd',
                                                observed_frame=prior['frame'],
-                                               observed_captured_at=prior['captured_at'])
-                else:
-                    floor = None
-            else:
-                floor = None
+                                               observed_captured_at=prior['captured_at'],
+                                               semantic_role_verified=False)
             if floor is not None:
                 self.bases[slot] = floor
             if tip is not None:

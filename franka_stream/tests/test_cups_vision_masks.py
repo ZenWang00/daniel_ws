@@ -272,12 +272,44 @@ class MultiSiteTrackingTests(unittest.TestCase):
         np.testing.assert_allclose(result["points"], (initial + result["raw_points"])/2, atol=1e-6)
 
     def test_collapsed_geometry_is_invalid_and_cannot_change_tracking_seeds(self):
+        self.assertTrue(self.model.validate_multi_site_geometry)
         initial = self.initialize()["points"].copy()
         with patch.object(self.module, "_robust_position", return_value=np.array([0., 0., .5])):
             result = self.model.track(frame_from_request(dict(frame_id=2, captured_at=2.), self.arrays))
         self.assertTrue(np.isnan(result["raw_points"]).all())
         self.assertTrue(np.isnan(result["points"]).all())
         np.testing.assert_array_equal(self.model.last_sites, initial)
+
+    def test_geometry_validation_config_defaults_to_legacy_and_accepts_explicit_false(self):
+        legacy = self.module.VisionModels(dict(DEFAULT_CONFIG, device="cpu"))
+        functional = self.module.VisionModels(dict(DEFAULT_CONFIG, device="cpu",
+                                                  validate_multi_site_geometry=False))
+        self.assertTrue(legacy.validate_multi_site_geometry)
+        self.assertFalse(functional.validate_multi_site_geometry)
+        with self.assertRaisesRegex(ValueError, "must be a boolean"):
+            self.module.VisionModels(dict(DEFAULT_CONFIG, device="cpu",
+                                           validate_multi_site_geometry="false"))
+
+    def test_functional_sites_keep_finite_estimates_and_update_seeds_without_shape_veto(self):
+        self.model.validate_multi_site_geometry = False
+        initial = self.initialize()["points"].copy()
+        fake = [initial[0], initial[1], initial[2], initial[2], initial[2]]
+        with patch.object(self.module, "_robust_position", side_effect=fake):
+            result = self.model.track(frame_from_request(dict(frame_id=2, captured_at=2.), self.arrays))
+        np.testing.assert_array_equal(result["raw_points"], fake)
+        np.testing.assert_allclose(result["points"], (initial + fake) / 2.)
+        np.testing.assert_array_equal(self.model.last_sites, fake)
+        self.assertEqual(result["ids"], [0, 1, 2, 3, 4])
+        self.assertEqual(result["masks"].shape, (5, 84, 84))
+
+    def test_disabling_shape_veto_keeps_local_search_and_mask_membership(self):
+        self.model.validate_multi_site_geometry = False
+        self.initialize()
+        self.arrays["depth"][:] = .7
+        result = self.model.track(frame_from_request(dict(frame_id=2, captured_at=2.), self.arrays))
+        self.assertTrue(np.isnan(result["raw_points"]).all())
+        np.testing.assert_array_equal(result["masks"][0], self.cutie.labels.cpu().numpy() == 1)
+        np.testing.assert_array_equal(result["masks"][2], self.cutie.labels.cpu().numpy() == 2)
 
     def test_distorted_rim_is_rejected_without_discarding_visible_tube_sites(self):
         initial = self.initialize()['points'].copy()

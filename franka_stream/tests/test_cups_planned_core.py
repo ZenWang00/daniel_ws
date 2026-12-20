@@ -16,12 +16,13 @@ def landmark(p, source="rgbd"):
 
 
 class OriginalFixture:
-    def __init__(self):
+    def __init__(self, semantic_role_verified=None):
         self.mouths = np.array([[-.24, -.175, .84], [-.24, .175, .86]])
         self.floors = self.mouths-[[0., 0., .134], [0., 0., .154]]
         self.tcp = np.array([-.104, .006, .968, 0., 0., 0., 1.])
         self.local = np.array([-.016, -.006, -.19])
         self.idx = 0
+        self.semantic_role_verified = semantic_role_verified
         self.control = RGBDTulipControl(self.tcp, [.3, .7, .1],
             dict(bounds_min=[-.6, -.5, .5], bounds_max=[0., .5, 1.5]), [.8, .2], held_color="red")
         self.replay = RGBDTulipReplay(self.control, vase=1, switch_from=0)
@@ -38,6 +39,8 @@ class OriginalFixture:
         pkt = dict(flowers=dict(red=flower), vases=vases, rack=dict(top=landmark([0, 0, .812])),
                    frame_valid=True, jaw_positions=[.002, .002], frame_index=self.idx,
                    control_time_s=.05*self.idx, frame_time_s=.05*self.idx)
+        if self.semantic_role_verified is not None:
+            pkt["semantic_role_verified"] = self.semantic_role_verified
         command = self.control.step(pkt, self.tcp, self.replay.input(pkt, self.tcp, .05), .05)
         self.tcp[:3] += .35*(command[:3]-self.tcp[:3])
         current = Rotation.from_quat(self.tcp[3:])
@@ -76,7 +79,7 @@ def test_original_planned_pickup_insert_redirect_trace_and_priors_unchanged():
 
 
 class HardwareFixture:
-    def __init__(self, count=2, manual=True, strict_floor=True, allow_frame_gaps=False):
+    def __init__(self, count=2, manual=True, strict_floor=True, allow_frame_gaps=False, min_axis_length_m=.02):
         self.names = [f"cup_{i+1:02d}" for i in range(count)]
         self.mouths = np.array([[.5, -.1+.2*i, .1] for i in range(count)])
         self.floors = self.mouths-[0, 0, .12]
@@ -87,7 +90,8 @@ class HardwareFixture:
             dict(bounds_min=[0, -.7, .02], bounds_max=[.85, .7, .9]), np.arange(1, count+1),
             held_color="tube_01", vase_ids=self.names, start_from_support=False, check_grasp=False,
             yaw_offsets_deg=np.zeros(count), manual_occlusion=manual, wait_for_reacquisition=True,
-            require_observed_floor=strict_floor, allow_frame_gaps=allow_frame_gaps)
+            require_observed_floor=strict_floor, allow_frame_gaps=allow_frame_gaps,
+            min_axis_length_m=min_axis_length_m)
 
     def packet(self):
         tip = self.tcp[:3]+Rotation.from_quat(self.tcp[3:]).apply(self.local)
@@ -154,6 +158,68 @@ def test_horizontal_tube_has_no_upright_rack_precondition():
     local_axis = Rotation.from_quat(before[3:]).inv().apply([1., 0., 0.])
     np.testing.assert_allclose(f.control._upright.apply(local_axis), [0., 0., 1.], atol=1e-14)
     np.testing.assert_array_equal(f.tcp, before)
+
+
+@pytest.mark.parametrize("minimum, initialized", [(.02, False), (1e-8, True)])
+def test_functional_keypoint_axis_only_requires_nonzero_with_explicit_threshold(minimum, initialized):
+    f = HardwareFixture(min_axis_length_m=minimum)
+    packet = f.packet()
+    tip = np.array(packet["flowers"]["tube_01"]["tip"]["xyz"])
+    packet["flowers"]["tube_01"]["top"]["xyz"] = (tip+[0., 0., .005]).tolist()
+    before = f.tcp.copy()
+    f.control.step(packet, f.tcp, [0, 0], .05)
+    assert (f.control._tip_in_tcp is not None) is initialized
+    np.testing.assert_array_equal(f.control.pose, before)
+
+
+def test_functional_keypoint_target_reached_is_not_physical_pass():
+    f = OriginalFixture(semantic_role_verified=False)
+    for _ in range(270):
+        f.tick()
+    assert f.control.result == f.control.status == "TARGET_REACHED"
+    assert f.control.checkpoints["final"]["semantic_role_verified"] is False
+    before = f.control.pose.copy()
+    f.tick()
+    np.testing.assert_array_equal(f.control.pose, before)
+
+
+@pytest.mark.parametrize("functional", [False, True])
+def test_default_two_mm_uncertainty_allows_only_nominal_functional_target_reached(functional):
+    f = HardwareFixture(count=1, manual=False)
+    f.tcp[:2] = f.mouths[0, :2]
+    f.tcp[2] = f.floors[0, 2]+.022-f.local[2]
+    f.control.pose = f.tcp.copy()
+
+    def uncertain_points(packet):
+        if functional:
+            packet["semantic_role_verified"] = False
+        for name in ("tip", "top", "lowest"):
+            packet["flowers"]["tube_01"][name]["sigma_m"] = .002
+        vase = packet["vases"][f.names[0]]
+        for name in ("rim", "floor"):
+            vase[name]["sigma_m"] = .002
+        for estimate in (packet["relative_depth"][f.names[0]], vase["floor"]["tip_gap"]):
+            gap = estimate["estimate_m"]
+            estimate["interval_m"] = [gap-.008, gap+.008]
+
+    f.tick(change=uncertain_points)
+    f.control.active, f.control.phase, f.control._entered = 0, "insert", True
+    for i in range(25):
+        f.tick(change=uncertain_points)
+        if i < 20:
+            assert f.control.result is None  # original one-second stability window
+    before = f.tcp.copy()
+    if functional:
+        assert f.control.result == f.control.status == "TARGET_REACHED"
+        evidence = f.control.checkpoints["final"]
+        assert evidence["semantic_role_verified"] is False
+        np.testing.assert_allclose(evidence["interval_m"], [.014, .030], atol=1e-12)
+        f.tick([1, 0], uncertain_points)
+        np.testing.assert_array_equal(f.tcp, before)  # terminal command holds; no release action
+    else:
+        assert f.control.result is None and f.control.status == "HOLD"
+        assert "间隙区间" in f.control.hold_reason
+        assert "final" not in f.control.checkpoints
 
 
 def test_repeat_frame_uses_explicit_occlusion_path_not_synthetic_frame_ids():

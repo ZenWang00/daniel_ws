@@ -36,7 +36,6 @@ class InsertionExperiment(Experiment):
         self.insertion_hold = None
         self.insertion_message = ''
         self.pose_history = deque(maxlen=500)
-        self.geometry_frames = deque(maxlen=3)
         self.last_geometry_frame = None
         self.last_geometry_stamp = None
         self.last_target_frame = None
@@ -53,9 +52,10 @@ class InsertionExperiment(Experiment):
             raise ValueError('Insertion cursor speed must be in (0, .14] m/s')
 
     def vision_config(self):
-        # Same sampler, more evidence for a tube axis and several rim points.
+        # Same sampler; more candidates for functional object landmarks.
         return dict(super().vision_config(), num_candidates_per_mask=24,
-                    min_dist_bt_keypoints=.008, visual_tracking=True)
+                    min_dist_bt_keypoints=.008, visual_tracking=True,
+                    validate_multi_site_geometry=False)
 
     def select_semantics(self, proposal, api_config):
         self.roles = self.future(select_insertion_roles, proposal['payload'], proposal['arrays'],
@@ -96,32 +96,29 @@ class InsertionExperiment(Experiment):
     def plan_initial_grasps(self):
         if 'insert' not in self.plan_stages:
             return super().plan_initial_grasps()
-        from .insertion_geometry import estimate_tube_geometry
-        estimate = estimate_tube_geometry(self.full_sample, self.roles, self.tracking_ids)
-        self.geometry = {key: estimate[key] for key in ('tube_length_m', 'tube_radius_m')
-                         if estimate.get(key) is not None}
-        self.geometry.update(self.geometry_overrides)
-        # Validate observed geometry before motion; unknown floors remain unknown.
+        self.geometry = dict(self.geometry_overrides)
+        self.geometry.pop('observed_floor_cache', None)
+        # Bind the model's functional references. No tube-size estimation or
+        # circular/level opening certification is required before GraspNet.
         scene = build_scene(self.roles, self.tracking_ids, self.full_sample['raw_points'],
                             self.robot.snapshot()['pose'],
                             self.full_sample['frame']['arrays']['T_base_camera'][:3, 0], self.geometry)
-        self.geometry.update(tube_length_m=scene['tube_length_m'],
-                             tube_radius_m=scene['tube_radius_m'],
-                             cup_inner_depths_m=scene['cup_inner_depths_m'])
-        points = dict(zip(self.tracking_ids, self.full_sample['raw_points']))
-        # Keep the original absolute floor measurement and its observation
-        # provenance across grasping. A numeric depth override is not RGB-D.
+        # Cache the same selected keypoint estimates across grasping; coordinate
+        # provenance does not establish that the assigned role is correct.
         self.geometry['observed_floor_cache'] = {
-            cup['object_name']: dict(xyz=points[cup['floor_keypoint_id']].tolist(),
+            cup['object_name']: dict(xyz=scene['bases'][index],
                                     rim=scene['mouths'][index],
                                     frame=self.full_sample['frame']['frame_id'],
-                                    captured_at=self.full_sample['frame']['captured_at'])
+                                    captured_at=self.full_sample['frame']['captured_at'],
+                                    source_keypoint_ids=cup['floor_keypoint_ids'],
+                                    semantic_role_verified=False)
             for index, cup in enumerate(self.roles['cups'])
-            if scene['floor_sources'][index] == 'observed_inner_floor'
+            if np.isfinite(np.asarray(scene['bases'][index], dtype=float)).all()
         }
         atomic_json(self.directory/'initial-insertion-geometry.json', dict(
             frame_id=self.full_sample['frame']['frame_id'], geometry=self.geometry,
-            visual_estimate=estimate, source='same_frame_keypoints_and_depth',
+            landmark_bindings=scene.get('landmark_bindings'),
+            source='functional_keypoint_estimate', semantic_role_verified=False,
             manual_overrides=self.geometry_overrides, physical_accuracy_verified=False))
         super().plan_initial_grasps()
 
@@ -135,7 +132,6 @@ class InsertionExperiment(Experiment):
         if accepted:
             self.stage = 'grasp'
             self.insertion = None
-            self.geometry_frames.clear()
             self.insertion_requested_at = None
             self.pending_b_cancel = self.b_cancel_sent = False
             self.log('plan_grasp_recomputed', previous_stage=previous_stage,
@@ -167,16 +163,17 @@ class InsertionExperiment(Experiment):
         self.insertion_hold = np.asarray(snapshot['pose']).copy()
         self.stage = self.controller.phase = 'insertion_prepare'
         self.insertion = None
-        self.geometry_frames.clear()
         self.last_geometry_frame = None
         self.last_geometry_stamp = None
         self.pad.gate = InputGate()
-        self.insertion_message = 'Holding for fresh tube endpoints and cup rims; no extra A required'
+        self.insertion_message = 'Holding for fresh functional keypoints; no extra A required'
         self.announce(self.insertion_message, event='insertion_handoff_started',
                       grasp_verification='operator_judges_no_automatic_empty_check',
                       robot_gripper_command_sent=False)
 
     def _prepare_insertion(self, snapshot):
+        if self.stage != 'insertion_prepare':
+            return
         sample = self.full_sample
         if sample is None:
             return
@@ -200,16 +197,7 @@ class InsertionExperiment(Experiment):
                 raise ValueError('Keep the held tube stationary during handoff')
             scene = build_scene(self.roles, self.tracking_ids, sample['raw_points'], paired[1],
                                 frame['arrays']['T_base_camera'][:3, 0], self.geometry)
-            # Wait for repeated visible geometry after closure, not the old grasp frame.
-            geometry = np.r_[scene['stem_bottom'], scene['stem_top'], np.ravel(scene['mouths'])]
-            if self.geometry_frames and np.max(np.abs(geometry-self.geometry_frames[-1])) > .01:
-                self.geometry_frames.clear()
-            self.geometry_frames.append(geometry)
-            if len(self.geometry_frames) < 3:
-                self.insertion_message = f'Waiting for stable post-grasp geometry ({len(self.geometry_frames)}/3)'
-                return
         except (ValueError, KeyError) as exc:
-            self.geometry_frames.clear()
             message = str(exc)
             if message != self.insertion_message:
                 self.announce('Insertion waiting: ' + message, event='insertion_geometry_unavailable',
@@ -307,10 +295,12 @@ class InsertionExperiment(Experiment):
                 if role.endswith('_keypoint_id') and key is not None:
                     labels.setdefault(key, []).append('tube ' + role.removesuffix('_keypoint_id'))
             for cup in self.roles['cups']:
-                for key in cup['opening_keypoint_ids']:
-                    labels.setdefault(key, []).append(cup['object_name'] + ' rim')
-                if cup.get('floor_keypoint_id') is not None:
-                    labels.setdefault(cup['floor_keypoint_id'], []).append(cup['object_name'] + ' floor')
+                for role in ('mouth', 'floor'):
+                    for key in cup[role + '_keypoint_ids']:
+                        labels.setdefault(key, []).append(cup['object_name'] + ' ' + role + ' reference')
+                    group = np.array([points[key] for key in cup[role + '_keypoint_ids']])
+                    if np.isfinite(group).all():
+                        markers.append((cup['object_name'] + ' ' + role + ' estimate', group.mean(axis=0)))
             for key in self.tracking_ids:
                 markers.append((f"K{key} {'/'.join(labels.get(key, []))}", points[key]))
         value['markers'] = markers
