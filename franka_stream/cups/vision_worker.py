@@ -153,10 +153,10 @@ class VisionWorker:
             if (not isinstance(ids, list) or not ids or any(type(i) is not int for i in ids)
                     or len(set(ids)) != len(ids)
                     or not isinstance(masks, list) or len(masks) != len(ids)
-                    or any(type(i) is not int for i in masks) or len(set(masks)) != len(masks)
+                    or any(type(i) is not int for i in masks)
                     or any(mask not in self.proposal_members or key not in self.proposal_members[mask]
                            for key, mask in zip(ids, masks))):
-                raise ValueError("Select one distinct mask and original ID for every cup")
+                raise ValueError("Select distinct original IDs with their owned masks")
             frame = self.initial
             result = model.initialize(frame, masks, ids)
             self.ids = list(ids)
@@ -188,8 +188,12 @@ class VisionWorker:
         if (points.shape != (len(self.ids), 3) or masks.ndim != 3 or masks.dtype != bool
                 or masks.shape != (len(self.ids), *frame["views"][0]["depth"].shape)):
             raise ValueError("Invalid tracking result shapes")
+        raw_points = np.asarray(result.get("raw_points", points))
+        if raw_points.shape != points.shape:
+            raise ValueError("Invalid raw keypoint observation shape")
         return dict(frame_id=result["frame_id"], captured_at=result["captured_at"], ids=self.ids,
-                    visible=np.isfinite(points).all(axis=1).tolist()), {"points": points, "masks": masks}
+                    visible=np.isfinite(points).all(axis=1).tolist()), {
+                        "points": points, "raw_points": raw_points, "masks": masks}
 
 
 def main(argv=None):

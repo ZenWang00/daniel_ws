@@ -46,7 +46,8 @@ def grasp_segments(grasp):
 
 def render(frame, *, ids=(), points=None, grasps=(), confidence=None, selected=None,
            locked=None, phase='initializing', live=False, enabled=False, status='',
-           tracking_age=None, mapping=None):
+           tracking_age=None, mapping=None, markers=(), segments=(),
+           controls='Stick move | A capture | B refresh grasps | Q/Esc exit'):
     import cv2
     arrays = frame['arrays']
     image = cv2.cvtColor(arrays['rgb'], cv2.COLOR_RGB2BGR)
@@ -90,6 +91,13 @@ def render(frame, *, ids=(), points=None, grasps=(), confidence=None, selected=N
         if xy is not None and 0 <= xy[0] < w and 0 <= xy[1] < h:
             cv2.circle(image, xy, 6, c, -1, cv2.LINE_AA)
             text(f'#{identifier}', (xy[0]+8, xy[1]-8), c)
+    for a, b in segments:
+        line(a, b, (255, 220, 80), 2)
+    for label, point in markers:
+        xy = pixel(point)
+        if xy is not None and 0 <= xy[0] < w and 0 <= xy[1] < h:
+            cv2.drawMarker(image, xy, (255, 220, 80), cv2.MARKER_CROSS, 10, 1)
+            text(label, (xy[0]+7, xy[1]+14), (255, 220, 80), .35)
     input_status = 'ready' if enabled else 'center stick'
     text(('LIVE' if live else 'PREVIEW - no commands') + f' | {phase} | input: {input_status}', (12, 24))
     text(status[:155], (12, 48), (150, 240, 255), .45)
@@ -114,5 +122,5 @@ def render(frame, *, ids=(), points=None, grasps=(), confidence=None, selected=N
         c = (70, 90, 255) if i == 0 else (90, 255, 90)
         cv2.arrowedLine(image, tuple(origin), tuple(end), c, 2, cv2.LINE_AA, tipLength=.2)
         text(label, tuple(end+[5, -6]), c, .38)
-    text('Stick move | A capture | B refresh grasps | Q/Esc exit', (12, h-12), scale=.43)
+    text(controls, (12, h-12), scale=.43)
     return image

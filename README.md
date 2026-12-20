@@ -88,9 +88,11 @@ ROS 客户端在 Docker 中运行。SSH 私钥不需要放进镜像。
 
 ## 抓杯实验
 
-原三杯共享控制流程已接入 D405/Franka，并支持单杯和多杯。
-更新后构建 `runtime vision grasp`，用 `station.py cups` 预览，`--live` 执行。
-完整的模型准备、检查和启动命令见 [抓杯实验说明](franka_stream/Cups-README.md)。
+原共享控制流程已接入 D405/Franka，当前默认入口抓取一个黑色圆柱体。
+原 VLM 规划插花流程迁移为抓管与插杯，使用 `station.py cups --task "抓取黑色管子并将其插入杯子"`。
+默认预览，`--live` 执行；已有可用镜像时本次只需更新源码。
+完整命令见 [抓管与插杯说明](franka_stream/Tube-Cups-README.md)，
+模型准备和旧抓取入口见 [抓取实验说明](franka_stream/Cups-README.md)。
 
 ## 其他环境入口
 

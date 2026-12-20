@@ -176,8 +176,46 @@ class VisionTests(unittest.TestCase):
             with self.subTest(ids=ids, masks=masks):
                 worker = VisionWorker(Models)
                 self.propose(worker)
-                with self.assertRaisesRegex(ValueError, "distinct mask and original ID"):
+                with self.assertRaisesRegex(ValueError, "distinct original IDs"):
                     worker("initialize", dict(frame_id=1, ids=ids, mask_ids=masks), {})
+
+    def test_multiple_sites_can_share_one_retained_object_mask(self):
+        class MultiModels(Models):
+            def propose(self, frame, selected_mask_ids):
+                result = super().propose(frame, selected_mask_ids)
+                result["candidates"] = [dict(id=i, world=[i*.01, 0, .5], pixel_rc=[14, i])
+                                        for i in (5, 6, 7)]
+                result["mask_members"] = {2: [5, 6, 7]}
+                return result
+
+            def track(self, frame):
+                count = len(self.ids)
+                return dict(frame_id=frame["frame_id"], captured_at=frame["captured_at"], ids=self.ids,
+                            points=np.full((count, 3), .4), raw_points=np.full((count, 3), .5),
+                            masks=np.ones((count, 28, 28), bool))
+
+        worker = VisionWorker(MultiModels)
+        self.propose(worker)
+        metadata, arrays = worker("initialize", dict(frame_id=1, ids=[5, 6, 7], mask_ids=[2, 2, 2]), {})
+        self.assertEqual(metadata["ids"], [5, 6, 7])
+        self.assertEqual(arrays["masks"].shape, (3, 28, 28))
+        np.testing.assert_array_equal(arrays["raw_points"], np.full((3, 3), .5))
+        np.testing.assert_array_equal(arrays["points"], np.full((3, 3), .4))
+        metadata, arrays = worker("track", *frame(2))
+        self.assertEqual(metadata["ids"], [5, 6, 7])
+        np.testing.assert_array_equal(arrays['raw_points'], np.full((3, 3), .5))
+
+    def test_wrong_raw_point_shape_is_rejected_before_leaving_worker(self):
+        class BrokenRaw(Models):
+            def track(self, frame):
+                result = super().track(frame)
+                result['raw_points'] = np.zeros((2, 3))
+                return result
+
+        worker = VisionWorker(BrokenRaw)
+        self.propose(worker)
+        with self.assertRaisesRegex(ValueError, 'raw keypoint observation shape'):
+            worker('initialize', dict(frame_id=1, ids=[5], mask_ids=[2]), {})
 
     def test_worker_rejects_background_membership_reintroduced_by_model(self):
         class BrokenModels(Models):
@@ -209,7 +247,7 @@ class VisionTests(unittest.TestCase):
         self.assertIn("raw_numbered_rgb", images)
         # An empty observation cannot initialize a tracker even if a caller
         # ignores the runtime's explicit failure after saving the diagnostics.
-        with self.assertRaisesRegex(ValueError, "distinct mask and original ID"):
+        with self.assertRaisesRegex(ValueError, "distinct original IDs"):
             worker("initialize", dict(frame_id=1, ids=[5], mask_ids=[2]), {})
 
 

@@ -7,7 +7,10 @@ xyzw quaternions. The only integrated operator state is the virtual cursor.
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from point_anchored_control import PointAnchoredControl, activation, contraction, vector as _vector
+if __package__:
+    from .point_anchored_control import PointAnchoredControl, activation, contraction, vector as _vector
+else:
+    from point_anchored_control import PointAnchoredControl, activation, contraction, vector as _vector
 
 PLANNED_STICK_SPEED_MPS = .14
 NOMINAL_SCALE = .18

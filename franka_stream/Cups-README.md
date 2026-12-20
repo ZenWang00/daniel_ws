@@ -1,5 +1,8 @@
 # Franka 黑色圆柱体抓取实验
 
+完整的 **VLM 规划抓管 → 插杯** 使用 `cups --task "抓取黑色管子并将其插入杯子"`，
+见 [抓管与插杯说明](Tube-Cups-README.md)。以下记录不带 `--task` 的原抓取入口。
+
 当前任务是“抓取一个黑色圆柱体”。沿用原三杯实验的抓取与控制流程
 `master-thesis-workspace@7f1d398d5dffbc2bec3932f290ef6993c5c8617e`：
 

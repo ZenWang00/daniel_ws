@@ -364,17 +364,27 @@ class VisionModels:
             raise ValueError("Select distinct proposed cup keypoint IDs")
         self.single_mask = False
         mask_ids = list(mask_ids)
-        if not self.single_mask and (len(mask_ids) != len(ids) or len(set(mask_ids)) != len(ids)):
-            raise ValueError("Each cup keypoint requires its own distinct SAM mask")
-        self.object_labels = np.arange(1, len(mask_ids) + 1)
-        self.site_labels = np.ones(len(ids), dtype=int) if self.single_mask else self.object_labels.copy()
-        selected_masks = np.stack([self.masks[i] for i in mask_ids])
+        if len(mask_ids) != len(ids) or any(i not in self.masks for i in mask_ids):
+            raise ValueError("Each keypoint requires an existing owned SAM mask")
+        # One Cutie object per physical mask; several geometric sites can belong
+        # to it. Repeated IDs are not overlapping objects.
+        distinct_masks = list(dict.fromkeys(mask_ids))
+        self.object_labels = np.arange(1, len(distinct_masks) + 1)
+        object_label = dict(zip(distinct_masks, self.object_labels))
+        self.site_labels = np.array([object_label[i] for i in mask_ids])
+        selected_masks = np.stack([self.masks[i] for i in distinct_masks])
         labels = np.where(selected_masks.sum(axis=0) == 1, selected_masks.argmax(axis=0) + 1, 0)
         selected = [self.candidates[i] for i in ids]
         if any(labels[tuple(p["pixel_rc"])] != label for p, label in zip(selected, self.site_labels)):
             raise ValueError("Each keypoint must lie unambiguously on its selected cup mask")
         points = np.array([p["world"] for p in selected], dtype=np.float32)
         self.ids = list(ids)
+        self.raw_points = points.copy()
+        self.last_sites = points.copy()
+        self.multi_site_groups = [np.flatnonzero(self.site_labels == label)
+                                  for label in self.object_labels
+                                  if np.count_nonzero(self.site_labels == label) > 1]
+        self.initial_site_distances = np.linalg.norm(points[:, None] - points[None, :], axis=-1)
         if self.visual_tracking:
             self.refs = self._reference_features(frame, points)
             self.history = [deque([p.copy()], maxlen=10) for p in points]
@@ -405,7 +415,8 @@ class VisionModels:
         depth = frame["views"][0]["depth"]
         masks = (labels == self.site_labels[:, None, None]) & (np.isfinite(depth) & (depth > 0))
         result = dict(frame_id=frame["frame_id"], captured_at=frame["captured_at"],
-                      ids=self.ids.copy(), points=points, visible=np.isfinite(points).all(axis=1), masks=masks)
+                      ids=self.ids.copy(), points=points, raw_points=self.raw_points.copy(),
+                      visible=np.isfinite(points).all(axis=1), masks=masks)
         if self.single_mask:
             result["mask"] = masks[0]
         return result
@@ -413,6 +424,7 @@ class VisionModels:
     @torch.inference_mode()
     def track(self, frame):
         points = np.full((len(self.ids), 3), np.nan, dtype=np.float32)
+        self.raw_points = points.copy()
         prediction = self.cutie.step(_rgb_tensor(frame["views"][0]["rgb"], self.device))
         # All permanent objects are registered together in label order at initialization.
         labels = prediction.argmax(dim=0).cpu().numpy()
@@ -434,6 +446,21 @@ class VisionModels:
             if not self.single_mask:
                 regions = labels == self.site_labels[:, None, None]
                 similarity.masked_fill_(~torch.as_tensor(regions, device=self.device), -torch.inf)
+            # Identical DINO features on a tube or cup cannot identify distinct
+            # material sites globally. Restrict multi-site associations to their
+            # previous local 3-D cells, with a 4 cm search bound. The ordinary
+            # one-keypoint-per-object path retains its original matching.
+            for group in self.multi_site_groups:
+                distances = np.linalg.norm(xyz[None] - self.last_sites[group, None, None], axis=-1)
+                nearest = distances.argmin(axis=0)
+                for local_index, site in enumerate(group):
+                    distance = distances[local_index]
+                    allowed = (nearest == local_index) & (distance <= .04)
+                    similarity[site].masked_fill_(~torch.as_tensor(allowed, device=self.device), -torch.inf)
+                    # Resolve near-identical feature scores locally instead of
+                    # averaging arbitrary far-apart pixels on a uniform object.
+                    penalty = np.nan_to_num(.10 * (distance / .04) ** 2, nan=0.)
+                    similarity[site] -= torch.as_tensor(penalty, device=self.device)
             top, indices = similarity.flatten(1).topk(min(100, valid.numel()), dim=1)
             for i, (values, flat_pixels) in enumerate(zip(top.cpu().numpy(), indices.cpu().numpy())):
                 keep = values >= .6
@@ -445,8 +472,25 @@ class VisionModels:
             if observation is None:
                 self.history[i].clear()
             else:
+                self.raw_points[i] = observation
                 self.history[i].append(observation)
                 points[i] = np.mean(self.history[i], axis=0)
+        for group in self.multi_site_groups:
+            observed = self.raw_points[group]
+            finite = np.isfinite(observed).all(axis=1)
+            pairs = finite[:, None] & finite[None, :]
+            measured = np.linalg.norm(observed[:, None] - observed[None, :], axis=-1)
+            reference = self.initial_site_distances[np.ix_(group, group)]
+            tolerance = np.maximum(.008, .2 * reference)
+            if np.any(pairs & (np.abs(measured - reference) > tolerance)):
+                # Do not present collapsed/swapped anchors as usable insertion
+                # geometry, or feed the rejected observation into later seeds.
+                self.raw_points[group] = np.nan
+                points[group] = np.nan
+                for site in group:
+                    self.history[site].clear()
+            else:
+                self.last_sites[group[finite]] = observed[finite]
 
 
 @torch.inference_mode()

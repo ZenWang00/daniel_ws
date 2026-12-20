@@ -65,6 +65,7 @@ def usable_observation(sample):
 
 class Experiment:
     def __init__(self, args):
+        self.task = TASK
         self.started_at = time.monotonic()
         self.loop_started_at = None
         self.first_target_published_at = None
@@ -125,16 +126,19 @@ class Experiment:
         if self.args.headless or time.monotonic()-self.last_render < 1/15:
             return
         self.last_render = time.monotonic()
+        image = render(frame, **self.display_state(state))
+        cv2.imshow('Daniel | Franka | D405', image)
+        if cv2.waitKey(1) & 0xff in (ord('q'), 27):
+            raise KeyboardInterrupt
+
+    def display_state(self, state=None):
         result = self.result
-        image = render(frame, ids=self.ids, points=None if self.sample is None else self.sample['points'],
+        return dict(ids=self.ids, points=None if self.sample is None else self.sample['points'],
                        grasps=self.grasps, confidence=result.get('confidence'), selected=result.get('selected'),
                        locked=result.get('locked'), phase=result.get('phase', 'preparing'),
                        live=self.args.live, enabled=bool(state and state['enabled']), status=self.status,
                        tracking_age=None if self.sample is None else time.monotonic()-self.sample['frame']['captured_at'],
                        mapping=self.mapping)
-        cv2.imshow('Daniel | Franka black cylinder | D405', image)
-        if cv2.waitKey(1) & 0xff in (ord('q'), 27):
-            raise KeyboardInterrupt
 
     def wait(self, poll, status, timeout=240):
         self.status = status
@@ -218,7 +222,7 @@ class Experiment:
         self.validator = Validator(snapshot, self.bounds_min, self.bounds_max)
         manifest_bytes = (Path(__file__).resolve().parents[2]/'docker/cups-models.json').read_bytes()
         model_manifest = json.loads(manifest_bytes)
-        atomic_json(self.directory/'session.json', dict(baseline_commit=BASELINE_COMMIT, task=TASK,
+        atomic_json(self.directory/'session.json', dict(baseline_commit=BASELINE_COMMIT, task=self.task,
                     mode='check' if self.args.check else ('live' if self.args.live else 'preview'),
                     requires_lb=False, input_policy='neutral_stick_then_direct_a_confirm_v1',
                     replan_button='B', grasp_completion_policy='manual_verification_no_auto_release_v1',
@@ -248,7 +252,7 @@ class Experiment:
         checks['interfaces'] = interfaces
         for name, client in [('vision', self.vision), ('grasp', self.grasp)]:
             checks[name] = self.exchange(client, 'check', status=f'Checking {name} models and CUDA')['payload']
-        config = dict(bounds_min=self.bounds_min.tolist(), bounds_max=self.bounds_max.tolist())
+        config = self.vision_config()
         segmented = self.exchange(self.vision, 'segment', frame_payload(frame, config=config), frame['arrays'],
                                   'Checking actual SAM segmentation on D405')
         # This device/model smoke check deliberately exercises all masks without API access.
@@ -465,7 +469,7 @@ class Experiment:
             frame = self.wait(next_frame, self.grasp_retry_message or 'Waiting for valid tracked RGB-D')
             tracked = self.exchange(self.vision, 'track', frame_payload(frame), frame['arrays'],
                                     'Tracking original objects for grasp generation')
-            self.sample = observation(frame, tracked, self.ids)
+            self.sample = self.bind_observation(frame, tracked)
             if self.grasp_retry_ready(self.sample):
                 return self.sample
 
@@ -486,10 +490,27 @@ class Experiment:
                 self.install_grasps(self.sample, grasps)
                 return
 
-    def initialize(self, frame):
+    def vision_config(self):
+        return dict(bounds_min=self.bounds_min.tolist(), bounds_max=self.bounds_max.tolist())
+
+    def select_semantics(self, proposal, api_config):
         from .semantic import select_cups
+        return self.future(select_cups, proposal['payload'], proposal['arrays'], self.directory,
+                           api_config, status='Selecting black cylinder keypoint and semantic prior')
+
+    def tracking_selection(self, selected):
+        return self.ids, [s['mask_id'] for s in selected]
+
+    def bind_observation(self, frame, response):
+        return observation(frame, response, self.ids)
+
+    def compute_target(self, state, snapshot, feedback, period):
+        return self.controller.step(state['stick'], state['a_pressed'] and self.args.live,
+                                    state['enabled'], snapshot, feedback)
+
+    def initialize(self, frame):
         from .mask_selection import select_task_masks
-        config = dict(bounds_min=self.bounds_min.tolist(), bounds_max=self.bounds_max.tolist())
+        config = self.vision_config()
         api_config = load_api_config(self.args.api_config)
         start = time.monotonic()
         segmented = self.exchange(self.vision, 'segment', frame_payload(frame, config=config), frame['arrays'],
@@ -497,9 +518,9 @@ class Experiment:
         self.log('segmentation_ready', frame_id=frame['frame_id'],
                  mask_count=len(segmented['payload']['masks']), duration_seconds=time.monotonic()-start)
         start = time.monotonic()
-        mask_ids = self.future(select_task_masks, TASK, segmented['payload'], segmented['arrays'],
+        mask_ids = self.future(select_task_masks, self.task, segmented['payload'], segmented['arrays'],
                                self.directory, api_config, status='Selecting task-relevant masks')
-        self.log('task_masks_selected', task=TASK, frame_id=frame['frame_id'], mask_ids=mask_ids,
+        self.log('task_masks_selected', task=self.task, frame_id=frame['frame_id'], mask_ids=mask_ids,
                  duration_seconds=time.monotonic()-start)
         print(f"Task mask selection: retained {len(mask_ids)}/{len(segmented['payload']['masks'])} masks; "
               f"details: {self.directory / 'mask_selection.json'}", flush=True)
@@ -508,18 +529,18 @@ class Experiment:
         self.log('keypoints_ready', frame_id=frame['frame_id'],
                  candidate_count=len(proposal['payload']['candidates']), duration_seconds=time.monotonic()-start)
         start = time.monotonic()
-        selected = self.future(select_cups, proposal['payload'], proposal['arrays'], self.directory,
-                               api_config, status='Selecting black cylinder keypoint and semantic prior')
+        selected = self.select_semantics(proposal, api_config)
         self.log('semantics_ready', frame_id=frame['frame_id'], selected_count=len(selected),
                  selected_keypoint_ids=[item['keypoint_index'] for item in selected],
                  duration_seconds=time.monotonic()-start)
         self.ids = [item['keypoint_index'] for item in selected]
         self.names = [item['object_name'] for item in selected]
         self.weights = [item['weight'] for item in selected]
+        track_ids, track_masks = self.tracking_selection(selected)
         initialized = self.exchange(self.vision, 'initialize',
-                                    frame_payload(frame, ids=self.ids, mask_ids=[s['mask_id'] for s in selected]),
+                                    frame_payload(frame, ids=track_ids, mask_ids=track_masks),
                                     status='Initializing persistent object identity')
-        self.sample = observation(frame, initialized, self.ids)
+        self.sample = self.bind_observation(frame, initialized)
         self.plan_initial_grasps()
 
     def propose(self, segmented, mask_ids, status):
@@ -601,8 +622,7 @@ class Experiment:
                                    confidence=np.asarray(self.weights).copy(),
                                    capture_state=None, event=None, error=None)
             else:
-                self.result = self.controller.step(state['stick'], state['a_pressed'] and self.args.live,
-                                                    state['enabled'], snapshot, feedback)
+                self.result = self.compute_target(state, snapshot, feedback, period)
             route = getattr(getattr(self.controller, 'core', None), 'capture_route', None)
             self.control_trace.update(result=self.result, phase=self.result['phase'],
                                       route_stage=getattr(route, 'stage', None))
@@ -659,7 +679,7 @@ class Experiment:
             self.control_trace.update(location='poll_workers')
             tracked = self.vision.poll()
             if tracked is not None:
-                self.sample = observation(pending_frame, tracked, self.ids)
+                self.sample = self.bind_observation(pending_frame, tracked)
                 pending_frame = None
             if detection_future is not None and detection_future.done():
                 try:
@@ -789,6 +809,10 @@ def main(argv=None):
     mode.add_argument('--live', action='store_true')
     mode.add_argument('--check', action='store_true')
     parser.add_argument('--headless', action='store_true')
+    parser.add_argument('--insert', action='store_true', help='Use original VLM task planner with the default tube-into-cup instruction')
+    parser.add_argument('--task', help='Task instruction for the VLM pick/insert planner; activates planning mode')
+    parser.add_argument('--insertion-speed', type=float, help='Insertion cursor speed; defaults to --stick-speed')
+    parser.add_argument('--insertion-geometry', help='Optional measured geometry JSON; default derives geometry from RGB-D keypoints')
     parser.add_argument('--device', default='/dev/input/js0')
     parser.add_argument('--stick-speed', type=validate_stick_speed, default=DEFAULT_STICK_SPEED,
                         metavar='MPS', help='Joystick target progression in (0, 0.14] m/s (default: 0.03)')
@@ -799,7 +823,11 @@ def main(argv=None):
     def terminate(signum, frame):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, terminate)
-    experiment = Experiment(args)
+    if args.insert or args.task:
+        from .insertion_runtime import InsertionExperiment
+        experiment = InsertionExperiment(args)
+    else:
+        experiment = Experiment(args)
     try:
         frame = experiment.startup()
         if args.check:

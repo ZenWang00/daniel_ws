@@ -149,6 +149,50 @@ class CupsLauncherTests(unittest.TestCase):
         self.assertEqual(prefixes[0], (True, False))
         self.assertTrue(prepare.call_args.kwargs['check'])
 
+    def test_planner_task_and_speed_are_forwarded_without_changing_worker_commands(self):
+        task = '抓取黑色管子并将其插入杯子'
+        for options, speed in ((['--task', task], '0.03'),
+                               (['--insert', '--insertion-speed', '0.01'], '0.01')):
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as folder:
+                result, commands, _, _, _, _ = self.launch(Path(folder), options)
+                self.assertEqual(result, 0)
+                runtime = commands[-1]
+                self.assertIn('--insert', runtime)
+                self.assertEqual(runtime[runtime.index('--insertion-speed')+1], speed)
+                if '--task' in options:
+                    self.assertEqual(runtime[runtime.index('--task')+1], task)
+                self.assertNotIn('--live', runtime)
+                for command in commands[:-1]:
+                    self.assertNotIn('--task', command)
+                    self.assertNotIn('--insert', command)
+
+    def test_optional_geometry_stays_inside_workspace(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root/'geometry.json').write_text('{}')
+            result, commands, _, _, _, _ = self.launch(root, [
+                '--insert', '--insertion-geometry', 'geometry.json'])
+            self.assertEqual(result, 0)
+            self.assertIn('/workspace/daniel_ws/geometry.json', commands[-1])
+        for options in (['--insert', '--insertion-geometry', '/etc/passwd'],
+                        ['--insertion-geometry', 'geometry.json'],
+                        ['--insert', '--insertion-geometry', 'missing.json']):
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as folder:
+                result, commands, _, prepare, _, _ = self.launch(Path(folder), options)
+                self.assertEqual(result, 2)
+                self.assertFalse(commands)
+                prepare.assert_not_called()
+
+    def test_invalid_insertion_speed_is_rejected_before_models_or_workers(self):
+        for speed in ('0', '-0.01', 'nan', 'inf', '0.140001'):
+            with self.subTest(speed=speed), tempfile.TemporaryDirectory() as folder:
+                result, commands, _, prepare, _, error = self.launch(Path(folder), [
+                    '--insert', f'--insertion-speed={speed}'])
+                self.assertEqual(result, 2)
+                self.assertIn('--insertion-speed', error)
+                self.assertFalse(commands)
+                prepare.assert_not_called()
+
     def test_explicit_live_flag_is_passed_only_to_runtime(self):
         with tempfile.TemporaryDirectory() as folder:
             result, commands, _, _, _, _ = self.launch(Path(folder), [
