@@ -74,6 +74,7 @@ class Experiment:
         self.closed = False
         self.events = (self.directory/'events.jsonl').open('a', buffering=1)
         self.attempt = 0
+        self.detection_count = 0
         self.mapping = None
         self.last_logged = None
         self.bounds_min = np.asarray(args.bounds_min, dtype=float)
@@ -224,40 +225,93 @@ class Experiment:
         tracked = self.exchange(self.vision, 'track', frame_payload(newer), newer['arrays'],
                                 'Checking actual Cutie/DINO tracking')
         sample = observation(newer, tracked, chosen)
-        from .grasp_selection import build_cloud
-        cloud, context = build_cloud(newer['arrays'], sample['masks'], self.bounds_min, self.bounds_max)
-        detected = self.exchange(self.grasp, 'detect', frame_payload(newer), dict(cloud=cloud),
-                                 'Checking full GraspNet inference')
+        check_names = [f'check_mask_{mask}']
+        context = self.begin_detection(sample, ids=chosen, names=check_names)
+        detected = self.wait(self.grasp.poll, 'Checking full GraspNet inference')
         self.validate_detection(newer, detected)
         rows = detected['arrays']['rows']
+        self.future(self.prepare_detected, sample, detected, chosen, check_names, True,
+                    status='Recording grasp stages; no robot feasibility or motion in --check')
         checks.update(camera=self.camera.manifest, robot_fk=self.validator.fk_errors,
                       tracked_ids=chosen, grasp_rows=int(len(rows)), cloud=context,
+                      grasp_diagnostics=detected['payload']['diagnostics'],
                       robot_commands_sent=False, physical_grasp_validated=False)
         atomic_json(self.directory/'checks.json', checks)
         print(json.dumps(checks, indent=2), flush=True)
 
-    def prepare(self, sample, rows):
+    def prepare(self, sample, rows, diagnostics=None):
         from .grasp_selection import select_grasps
         from .kinematics import Validator
         # Re-read actual q/F_T_EE immediately before checking endpoint reachability.
-        validator = Validator(self.robot.snapshot(), self.bounds_min, self.bounds_max)
+        snapshot = self.robot.snapshot()
+        if diagnostics is not None:
+            from .grasp_diagnostics import json_safe
+            diagnostics['robot_snapshot'] = json_safe(snapshot)
+        validator = Validator(snapshot, self.bounds_min, self.bounds_max)
+        if diagnostics is not None:
+            diagnostics['validator_urdf_sha256'] = validator.urdf_sha256
         grasps = select_grasps(rows, sample['frame']['arrays'], sample['masks'], self.ids,
-                              sample['points'], validator, object_names=self.names)
+                              sample['points'], validator, object_names=self.names, diagnostics=diagnostics)
         return grasps
+
+    def prepare_detected(self, sample, detected, ids=None, names=None, check_only=False):
+        """Persist matching/validation evidence on the existing preparation thread."""
+        from .grasp_diagnostics import load_evidence, stage_memberships, save_candidate_image, save_selection
+        self.validate_detection(sample['frame'], detected)
+        ids = self.ids if ids is None else ids
+        names = self.names if names is None else names
+        directory, inference, stages, source = load_evidence(self.directory, sample, detected)
+        report = dict(source, schema_version=1, diagnostic_id=directory.name, status='analyzing',
+                      ids=list(ids), object_names=list(names), inference_counts=inference['counts'],
+                      validation_tested=False, selection={},
+                      nonfinite_measurements='Stored as null; numeric arrays retain original values.')
+        try:
+            report['stage_surface_matching'] = stage_memberships(sample, stages, ids, names)
+            final = report['stage_surface_matching']['final_rows']
+            save_candidate_image(directory, sample, detected['arrays']['rows'], final, names)
+            print('GraspNet final surface matches: ' + ', '.join(
+                f"{cup['object_name']}={cup['accepted_count']}" for cup in final['cups']) +
+                f'; diagnostics: {directory}', flush=True)
+            if check_only:
+                report['status'] = 'check_only'
+                return report  # The asynchronous wait uses None to mean pending.
+            report['selection_attempted'] = True
+            grasps = self.prepare(sample, detected['arrays']['rows'], diagnostics=report['selection'])
+            report.update(status='selected', selected_grasps=grasps)
+            return grasps
+        except Exception as exc:
+            report.update(status='error', error=f'{type(exc).__name__}: {exc}')
+            raise
+        finally:
+            report['validation_tested'] = bool(report['selection'].get('validator_call_order'))
+            save_selection(directory, report)
 
     @staticmethod
     def validate_detection(frame, detected):
         if any(detected['payload'].get(k) != frame[k] for k in ('frame_id', 'captured_at')):
             raise ValueError('GraspNet result belongs to a different source snapshot')
 
-    def begin_detection(self, sample):
+    def begin_detection(self, sample, ids=None, names=None):
         from .grasp_selection import build_cloud
+        from .grasp_diagnostics import rgbd_digest
         if not usable_observation(sample):
             raise ValueError('Every original cup needs a valid point and mask/depth before grasp generation')
         cloud, context = build_cloud(sample['frame']['arrays'], sample['masks'], self.bounds_min, self.bounds_max)
-        self.grasp.submit('detect', frame_payload(sample['frame']), dict(cloud=cloud))
+        self.detection_count += 1
+        diagnostic_id = f"{'check' if self.args.check else 'attempt'}-{self.detection_count:04d}"
+        ids = self.ids if ids is None else ids
+        names = self.names if names is None else names
+        payload = frame_payload(sample['frame'], diagnostic_id=diagnostic_id,
+                                frame_sha256=rgbd_digest(sample['frame']), ids=list(ids), object_names=list(names),
+                                context=context, bounds_min=self.bounds_min.tolist(), bounds_max=self.bounds_max.tolist(),
+                                calibration_sha256=self.camera.manifest['calibration_sha256'],
+                                mode='check' if self.args.check else ('live' if self.args.live else 'preview'))
+        arrays = dict(sample['frame']['arrays'], cloud=cloud, masks=sample['masks'], points=sample['points'])
+        self.grasp.submit('detect', payload, arrays)
         self.status = 'Generating fixed grasps for this attempt'
-        self.log('detection_started', frame_id=sample['frame']['frame_id'], context=context)
+        self.log('detection_started', frame_id=sample['frame']['frame_id'], context=context,
+                 diagnostic_directory=f'grasp-diagnostics/{diagnostic_id}')
+        return context
 
     def install_grasps(self, sample, grasps):
         from .control import Controller
@@ -311,7 +365,7 @@ class Experiment:
         self.begin_detection(self.sample)
         detected = self.wait(self.grasp.poll, self.status)
         self.validate_detection(self.sample['frame'], detected)
-        grasps = self.future(self.prepare, self.sample, detected['arrays']['rows'], status='Checking FR3 endpoint IK')
+        grasps = self.future(self.prepare_detected, self.sample, detected, status='Checking FR3 endpoint IK')
         self.install_grasps(self.sample, grasps)
 
     def propose(self, segmented, mask_ids, status):
@@ -402,7 +456,7 @@ class Experiment:
             detected = self.grasp.poll()
             if detected is not None:
                 self.validate_detection(detection_sample['frame'], detected)
-                selection_future = self.pool.submit(self.prepare, detection_sample, detected['arrays']['rows'])
+                selection_future = self.pool.submit(self.prepare_detected, detection_sample, detected)
             if selection_future is not None and selection_future.done():
                 self.install_grasps(detection_sample, selection_future.result())
                 detection_sample = selection_future = None

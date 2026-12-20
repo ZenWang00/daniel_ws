@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from cups.ipc import serve
+from cups.ipc import serve, atomic_json, _save_arrays
 from cups.run import Experiment
 from cups.vision_worker import frame_digest, frame_from_request
 
@@ -152,7 +152,15 @@ class EndToEndTests(unittest.TestCase):
                 if op == 'check':
                     return dict(ready=True), {}
                 detections.append(payload.copy())
-                return payload, dict(rows=np.ones((1, 17)))
+                destination = Path(directory)/'grasp-diagnostics'/payload['diagnostic_id']
+                destination.mkdir(parents=True, exist_ok=False)
+                _save_arrays(destination/'input.npz', arrays)
+                atomic_json(destination/'input.json', payload)
+                rows = np.ones((1, 17))
+                _save_arrays(destination/'inference.npz', dict(final_rows=rows, decoded_rows=rows,
+                            post_collision_rows=rows, sampled_cloud=arrays['cloud'][:20]))
+                atomic_json(destination/'inference.json', dict(payload, counts={'final_candidates': 1}))
+                return dict(payload, diagnostics=dict(diagnostic_id=payload['diagnostic_id'])), dict(rows=rows)
 
             def mask_selection(task, payload, arrays, directory, config):
                 stages.append('mask_selection')
@@ -234,6 +242,14 @@ class EndToEndTests(unittest.TestCase):
                     diagnostic_events = [e for e in events if e['event'] == 'keypoint_proposal_diagnostics']
                     self.assertEqual(len(diagnostic_events), 1)  # No repeat on grasp-empty retry.
                     self.assertEqual(diagnostic_events[0]['counts'], report['counts'])
+                for detection in detections:
+                    destination = Path(directory)/'grasp-diagnostics'/detection['diagnostic_id']
+                    record = json.loads((destination/'selection.json').read_text())
+                    self.assertEqual(record['frame_id'], detection['frame_id'])
+                    self.assertEqual(record['frame_sha256'], detection['frame_sha256'])
+                    self.assertEqual(record['status'], 'check_only' if check else 'selected')
+                    self.assertTrue((destination/'grasp_candidates.png').is_file())
+                    self.assertEqual(record['stage_surface_matching']['final_rows']['row_count'], 1)
                 if semantic_error or no_points:
                     self.assertEqual(stages, ['segment', 'propose'] if check else
                                      ['segment', 'mask_selection', 'propose'] + (['semantic'] if semantic_error else []))
@@ -261,6 +277,7 @@ class EndToEndTests(unittest.TestCase):
                     self.assertEqual(experiment.controller.phase, 'held_unverified')
                     self.assertEqual(experiment.robot.actions, ['grasp', 'open', 'grasp'])
                     self.assertEqual(len(detections), 2)
+                    self.assertEqual([d['diagnostic_id'] for d in detections], ['attempt-0001', 'attempt-0002'])
                     self.assertGreater(detections[1]['captured_at'], detections[0]['captured_at'])
                     self.assertEqual(experiment.attempt, 2)
                 else:

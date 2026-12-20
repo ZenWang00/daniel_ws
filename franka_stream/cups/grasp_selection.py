@@ -55,6 +55,82 @@ def on_visible_cup(optical_xyz, intrinsic, depth, mask):
     return accepted
 
 
+def audit_visible_cups(optical_xyz, arrays, masks, ids, object_names=None, include_rows=True):
+    """Explain the existing optical surface test for every cup, without filtering.
+
+    Reasons identify the first failed condition. A candidate outside one cup may
+    belong to another. Summary mode avoids constructing per-point JSON records
+    for the full input cloud; it uses exactly the same acceptance arithmetic.
+    """
+    depth, k, _, unique_masks = _inputs(arrays, masks)
+    masks = np.asarray(masks)
+    xyz = np.asarray(optical_xyz)
+    ids = list(ids)
+    names = list(object_names) if object_names is not None else [f"cup_{i+1:02d}" for i in range(len(masks))]
+    if (xyz.ndim != 2 or xyz.shape[1] != 3 or len(ids) != len(masks)
+            or len(names) != len(masks) or any(type(i) is not int for i in ids)):
+        raise ValueError("Surface audit needs Nx3 optical points and one ID/name per cup")
+    finite = np.isfinite(xyz).all(axis=1)
+    positive = finite & (xyz[:, 2] > 0)
+    positive_rows = np.flatnonzero(positive)
+    uv = np.full((len(xyz), 2), np.nan)
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        projected = xyz[positive_rows] @ k.T
+        uv[positive_rows] = np.rint(projected[:, :2] / projected[:, 2:3])
+    inside = (positive & (uv[:, 0] >= 0) & (uv[:, 0] < depth.shape[1])
+              & (uv[:, 1] >= 0) & (uv[:, 1] < depth.shape[0]))
+    inside_rows = np.flatnonzero(inside)
+    u, v = uv[inside_rows].astype(int).T
+    observed = np.full(len(xyz), np.nan)
+    errors = np.full(len(xyz), np.nan)
+    depth_matches = np.zeros(len(xyz), dtype=bool)
+    observed[inside_rows] = depth[v, u]
+    # Preserve the original subtraction dtype, including float32 boundary cases.
+    measured_errors = np.abs(depth[v, u] - xyz[inside_rows, 2])
+    errors[inside_rows] = measured_errors
+    depth_matches[inside_rows] = measured_errors <= .002
+    hits = np.zeros((len(masks), len(xyz)), dtype=bool)
+    hits[:, inside_rows] = masks[:, v, u]
+    hit_count = hits.sum(axis=0)
+    reason_names = ("nonfinite", "nonpositive_z", "out_of_image", "outside_mask",
+                    "ambiguous_mask", "invalid_depth", "depth_mismatch")
+    report = dict(schema_version=1, row_count=len(xyz), coordinate_frame="color_optical",
+                  depth_tolerance_m=.002, reason_policy="first_failed_condition_per_cup", cups=[])
+
+    def number(value):
+        return float(value) if np.isfinite(value) else None
+
+    for slot, (mask, key, name) in enumerate(zip(unique_masks, ids, names)):
+        accepted = np.zeros(len(xyz), dtype=bool)
+        accepted[inside_rows] = mask[v, u] & depth_matches[inside_rows]
+        reasons = np.full(len(xyz), "accepted", dtype="<U32")
+        # Set later failures first so earlier conditions have precedence.
+        reasons[~accepted] = "depth_mismatch"
+        reasons[~accepted & (~np.isfinite(observed) | (observed <= 0))] = "invalid_depth"
+        reasons[inside & hits[slot] & (hit_count > 1)] = "ambiguous_mask"
+        reasons[inside & ~hits[slot]] = "outside_mask"
+        reasons[positive & ~inside] = "out_of_image"
+        reasons[finite & ~positive] = "nonpositive_z"
+        reasons[~finite] = "nonfinite"
+        cup = dict(object_name=name, keypoint_id=key, mask_slot=slot,
+                   accepted_count=int(accepted.sum()),
+                   rejection_counts={reason: int((reasons == reason).sum()) for reason in reason_names})
+        if include_rows:
+            cup["accepted_row_indices"] = np.flatnonzero(accepted).tolist()
+            cup["rows"] = []
+            for index in range(len(xyz)):
+                members = np.flatnonzero(hits[:, index]).tolist()
+                pixel = [int(uv[index, 1]), int(uv[index, 0])] if np.isfinite(uv[index]).all() else None
+                cup["rows"].append(dict(row_index=index,
+                    optical_xyz_m=[number(value) for value in xyz[index]], pixel_rc=pixel,
+                    finite_xyz=bool(finite[index]), positive_z=bool(positive[index]), inside_image=bool(inside[index]),
+                    raw_mask_slots=members, unique_mask_slot=members[0] if len(members) == 1 else None,
+                    observed_depth_m=number(observed[index]), depth_error_m=number(errors[index]),
+                    accepted=bool(accepted[index]), rejection_reason=None if accepted[index] else str(reasons[index])))
+        report["cups"].append(cup)
+    return report
+
+
 def build_cloud(arrays, masks, bounds_min, bounds_max):
     depth, k, transform, masks = _inputs(arrays, masks)
     bounds_min, bounds_max = np.asarray(bounds_min), np.asarray(bounds_max)
@@ -83,13 +159,32 @@ def build_cloud(arrays, masks, bounds_min, bounds_max):
 
 
 def select_grasps(rows, arrays, masks, ids, points, validator, object_names=None,
-                  min_pregrasp_xy_m=.02):
+                  min_pregrasp_xy_m=.02, diagnostics=None):
     """Select one feasible grasp per cup, retaining original IDs and source geometry.
 
     validator(center_base, rotation_base, width_m, depth_m) returns a mapping with
     pregrasp_pose_world and close_pose_world (xyz + xyzw, each length 7). It raises
     InvalidGraspError only for candidate infeasibility; programming errors propagate.
     """
+    if diagnostics is not None:
+        diagnostics.update(schema_version=1, status="running", candidate_order=[],
+                           validation={}, validator_call_order=[], separation_checks=[],
+                           backtracking_started=False, selected_indices=[])
+    try:
+        result = _select_grasps(rows, arrays, masks, ids, points, validator, object_names,
+                                min_pregrasp_xy_m, diagnostics)
+    except Exception as error:
+        if diagnostics is not None:
+            diagnostics.update(status="error", error=dict(type=type(error).__name__, message=str(error)))
+        raise
+    if diagnostics is not None:
+        diagnostics.update(status="selected", selected_indices=[grasp["selected_index"] for grasp in result])
+    return result
+
+
+def _select_grasps(rows, arrays, masks, ids, points, validator, object_names,
+                   min_pregrasp_xy_m, diagnostics):
+    original_masks = masks
     depth, k, transform, masks = _inputs(arrays, masks)
     rows = np.asarray(rows, dtype=float)
     points = np.asarray(points, dtype=float)
@@ -103,6 +198,22 @@ def select_grasps(rows, arrays, masks, ids, points, validator, object_names=None
         raise ValueError("Expected N distinct cup IDs, N measured points and Mx17 GraspNet rows")
     if not np.isfinite(min_pregrasp_xy_m) or min_pregrasp_xy_m <= 0:
         raise ValueError("Minimum pregrasp separation must be positive")
+    if diagnostics is not None:
+        diagnostics.update(candidate_count=len(rows), min_pregrasp_xy_m=float(min_pregrasp_xy_m),
+                           validation={str(i): dict(status="not_tested") for i in range(len(rows))})
+        diagnostics["surface_matching"] = audit_visible_cups(rows[:, 13:16], arrays, original_masks,
+                                                             ids, object_names=names)
+        diagnostics["missing_surface_cups"] = [cup["object_name"] for cup in diagnostics["surface_matching"]["cups"]
+                                                if not cup["accepted_count"]]
+        # Record every cup before retaining the original first-missing-cup error.
+        centers = rows[:, 13:16] @ transform[:3, :3].T + transform[:3, 3]
+        for cup, point in zip(diagnostics["surface_matching"]["cups"], points):
+            indices = np.asarray(cup["accepted_row_indices"], dtype=int)
+            distances = np.linalg.norm(centers[indices] - point, axis=1)
+            order = np.argsort(distances, kind="stable")
+            diagnostics["candidate_order"].append(dict(object_name=cup["object_name"],
+                keypoint_id=cup["keypoint_id"], row_indices=indices[order].tolist(),
+                distances_m=distances[order].tolist()))
     if not len(rows):
         raise NoFeasibleGraspError("GraspNet returned no candidates")
     centers = rows[:, 13:16] @ transform[:3, :3].T + transform[:3, 3]
@@ -124,9 +235,13 @@ def select_grasps(rows, arrays, masks, ids, points, validator, object_names=None
                 row = rows[index]
                 rotation = transform[:3, :3] @ row[4:13].reshape(3, 3)
                 try:
+                    if diagnostics is not None:
+                        diagnostics["validation"][str(index)] = dict(status="testing", object_name=names[slot])
                     if (not np.isfinite(row).all() or row[3] <= 0 or np.linalg.det(rotation) <= 0
                             or not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-4)):
                         raise InvalidGraspError("Invalid GraspNet geometry")
+                    if diagnostics is not None:
+                        diagnostics["validator_call_order"].append(index)
                     result = dict(validator(centers[index].copy(), rotation.copy(), float(row[1]), float(row[3])))
                     for label in ("pregrasp_pose_world", "close_pose_world"):
                         pose = np.asarray(result[label], dtype=float)
@@ -137,19 +252,35 @@ def select_grasps(rows, arrays, masks, ids, points, validator, object_names=None
                                   rotation_world=rotation.tolist(), approach_world=rotation[:, 0].tolist(),
                                   width_m=float(row[1]), depth_m=float(row[3]), score=float(row[0]))
                     validated[index] = result
+                    if diagnostics is not None:
+                        diagnostics["validation"][str(index)].update(status="accepted")
                 except InvalidGraspError as exc:
                     rejected[index] = str(exc)
+                    if diagnostics is not None:
+                        diagnostics["validation"][str(index)].update(status="rejected", reason=str(exc))
                     continue
+                except Exception as exc:
+                    if diagnostics is not None:
+                        diagnostics["validation"][str(index)].update(status="error", reason=str(exc),
+                                                                     error_type=type(exc).__name__)
+                    raise
             yield validated[index]
 
     def separated(a, b):
-        return np.linalg.norm(np.subtract(a["pregrasp_pose_world"][:2], b["pregrasp_pose_world"][:2])) > min_pregrasp_xy_m
+        distance = np.linalg.norm(np.subtract(a["pregrasp_pose_world"][:2], b["pregrasp_pose_world"][:2]))
+        accepted = distance > min_pregrasp_xy_m
+        if diagnostics is not None:
+            diagnostics["separation_checks"].append(dict(row_indices=[a["selected_index"], b["selected_index"]],
+                                                        distance_xy_m=float(distance), accepted=bool(accepted)))
+        return accepted
 
     selected = [next(options(slot), None) for slot in range(count)]
     if any(grasp is None for grasp in selected):
         missing = [name for name, grasp in zip(names, selected) if grasp is None]
         raise NoFeasibleGraspError("No feasible grasp for " + ", ".join(missing) + f"; rejected rows: {rejected}")
     if any(not separated(a, b) for a, b in combinations(selected, 2)):
+        if diagnostics is not None:
+            diagnostics["backtracking_started"] = True
         def search(partial):
             if len(partial) == count:
                 return partial

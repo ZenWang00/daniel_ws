@@ -1,3 +1,4 @@
+import json
 import sys
 from pathlib import Path
 import unittest
@@ -5,7 +6,7 @@ import unittest
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cups.grasp_selection import (build_cloud, select_grasps, on_visible_cup,
+from cups.grasp_selection import (audit_visible_cups, build_cloud, select_grasps, on_visible_cup,
                                   InvalidGraspError, NoFeasibleGraspError)
 from cups.grasp_worker import GraspWorker, sample_cloud, PARAMETERS
 
@@ -56,6 +57,119 @@ class SelectionTests(unittest.TestCase):
                                  arrays["intrinsic"], arrays["depth"], mask)
         np.testing.assert_array_equal(visible, [True, False, False])
 
+    def test_surface_audit_matches_existing_test_and_explains_all_rejection_stages(self):
+        arrays = observation()
+        masks = np.zeros((2, 21, 61), bool)
+        masks[0, :, :31] = True
+        masks[1, :, 30:50] = True  # Column 30 is deliberately ambiguous.
+        arrays['depth'][10, 28] = np.nan
+        arrays['depth'][10, 27] = 0.
+        xyz = np.array([[np.nan, 0., .5], [0., 0., -.5], [10., 0., .5],
+                        [.14, 0., .5], [0., 0., .5], [-.01, 0., .5],
+                        [-.015, 0., .5], [-.00503, 0., .503], [-.005, 0., .5]])
+        report = audit_visible_cups(xyz, arrays, masks, [7, 11])
+        unique = masks & (masks.sum(axis=0) == 1)
+        for slot, cup in enumerate(report['cups']):
+            expected = on_visible_cup(xyz, arrays['intrinsic'], arrays['depth'], unique[slot])
+            self.assertEqual([record['accepted'] for record in cup['rows']], expected.tolist())
+            self.assertEqual(cup['accepted_count'], int(expected.sum()))
+            self.assertEqual(sum(cup['rejection_counts'].values()) + cup['accepted_count'], len(xyz))
+        rows = report['cups'][0]['rows']
+        self.assertEqual([record['rejection_reason'] for record in rows],
+            ['nonfinite', 'nonpositive_z', 'out_of_image', 'outside_mask', 'ambiguous_mask',
+             'invalid_depth', 'invalid_depth', 'depth_mismatch', None])
+        self.assertEqual(rows[4]['raw_mask_slots'], [0, 1])
+        self.assertIsNone(rows[4]['unique_mask_slot'])
+        self.assertEqual(rows[8]['pixel_rc'], [10, 29])
+        self.assertEqual(rows[8]['unique_mask_slot'], 0)
+        self.assertIsNone(rows[0]['optical_xyz_m'][0])
+        json.dumps(report, allow_nan=False)
+        summary = audit_visible_cups(xyz, arrays, masks, [7, 11], include_rows=False)
+        for detailed, counts in zip(report['cups'], summary['cups']):
+            self.assertNotIn('rows', counts)
+            self.assertNotIn('accepted_row_indices', counts)
+            self.assertEqual(detailed['rejection_counts'], counts['rejection_counts'])
+            self.assertEqual(detailed['accepted_count'], counts['accepted_count'])
+
+    def test_surface_audit_preserves_original_depth_threshold_dtype_arithmetic(self):
+        arrays = observation()
+        masks = np.ones((1, 21, 61), bool)
+        for dtype in (np.float32, np.float64):
+            # Include values straddling 2 mm plus the existing zero-depth edge
+            # case; diagnostics must not tighten the original surface filter.
+            for observed in (0., .5):
+                arrays['depth'][:] = observed
+                xyz = np.array([[0., 0., observed + delta]
+                                for delta in (.0019999, .002, .0020001)], dtype=dtype)
+                audit = audit_visible_cups(xyz, arrays, masks, [0])
+                expected = on_visible_cup(xyz, arrays['intrinsic'], arrays['depth'], masks[0])
+                self.assertEqual([r['accepted'] for r in audit['cups'][0]['rows']], expected.tolist())
+
+    def test_first_missing_cup_still_audits_other_cups_without_validator_calls(self):
+        arrays = observation()
+        masks = np.zeros((3, 21, 61), bool)
+        masks[0, :, :10] = True
+        masks[1, :, 10:20] = True
+        masks[2, :, 20:] = True
+        calls, diagnostic = [], {}
+        def never(*args):
+            calls.append(args)
+            return validator(*args)
+        with self.assertRaisesRegex(NoFeasibleGraspError, 'surface of cup_01'):
+            select_grasps(np.array([row(0)]), arrays, masks, [1, 2, 3],
+                          [[-.12, 0, .5], [-.08, 0, .5], [0, 0, .5]], never, diagnostics=diagnostic)
+        self.assertEqual(calls, [])
+        self.assertEqual([c['accepted_count'] for c in diagnostic['surface_matching']['cups']], [0, 0, 1])
+        self.assertEqual(diagnostic['missing_surface_cups'], ['cup_01', 'cup_02'])
+        self.assertEqual(diagnostic['validation']['0']['status'], 'not_tested')
+        self.assertEqual(diagnostic['status'], 'error')
+        self.assertEqual(diagnostic['error']['type'], 'NoFeasibleGraspError')
+        json.dumps(diagnostic, allow_nan=False)
+
+    def test_diagnostics_preserve_rejection_order_and_do_not_evaluate_unused_candidate(self):
+        arrays, masks = observation(), np.ones((1, 21, 61), bool)
+        candidates = np.array([row(.1), row(0), row(.05)])
+        sequences = []
+        results = []
+        diagnostic = {}
+        for log in (None, diagnostic):
+            calls = []
+            def reject_nearest(center, *args):
+                calls.append(float(center[0]))
+                if center[0] == 0:
+                    raise InvalidGraspError('IK residual too large')
+                return validator(center, *args)
+            results.append(select_grasps(candidates, arrays, masks, [5], [[0, 0, .5]],
+                                         reject_nearest, diagnostics=log))
+            sequences.append(calls)
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(sequences, [[0., .05], [0., .05]])
+        self.assertEqual(diagnostic['validator_call_order'], [1, 2])
+        self.assertEqual(diagnostic['candidate_order'][0]['row_indices'], [1, 2, 0])
+        self.assertEqual(diagnostic['validation']['1']['reason'], 'IK residual too large')
+        self.assertEqual(diagnostic['validation']['2']['status'], 'accepted')
+        self.assertEqual(diagnostic['validation']['0']['status'], 'not_tested')
+        self.assertEqual(diagnostic['selected_indices'], [2])
+        json.dumps(diagnostic, allow_nan=False)
+
+    def test_error_and_empty_paths_leave_serializable_selection_report(self):
+        arrays, masks = observation(), np.ones((1, 21, 61), bool)
+        diagnostic = {}
+        def broken(*args):
+            raise RuntimeError('robot snapshot is stale')
+        with self.assertRaisesRegex(RuntimeError, 'snapshot is stale'):
+            select_grasps(np.array([row(0)]), arrays, masks, [1], [[0, 0, .5]], broken, diagnostics=diagnostic)
+        self.assertEqual(diagnostic['validation']['0']['status'], 'error')
+        self.assertEqual(diagnostic['validator_call_order'], [0])
+        self.assertEqual(diagnostic['error']['type'], 'RuntimeError')
+        json.dumps(diagnostic, allow_nan=False)
+        diagnostic = {}
+        with self.assertRaisesRegex(NoFeasibleGraspError, 'returned no candidates'):
+            select_grasps(np.empty((0, 17)), arrays, masks, [1], [[0, 0, .5]], validator, diagnostics=diagnostic)
+        self.assertEqual(diagnostic['surface_matching']['row_count'], 0)
+        self.assertEqual(diagnostic['missing_surface_cups'], ['cup_01'])
+        json.dumps(diagnostic, allow_nan=False)
+
     def test_overlapping_masks_cannot_assign_seed_to_two_cups(self):
         arrays = observation()
         with self.assertRaises(NoFeasibleGraspError):
@@ -70,6 +184,13 @@ class SelectionTests(unittest.TestCase):
         selected = select_grasps(np.array([row(0), row(.005), row(.05)]), arrays, masks,
                                  [9, 10], [[0, 0, .5], [.005, 0, .5]], validator)
         self.assertEqual([g["selected_index"] for g in selected], [0, 2])
+        diagnostic = {}
+        repeated = select_grasps(np.array([row(0), row(.005), row(.05)]), arrays, masks,
+                                 [9, 10], [[0, 0, .5], [.005, 0, .5]], validator, diagnostics=diagnostic)
+        self.assertEqual(repeated, selected)
+        self.assertTrue(diagnostic['backtracking_started'])
+        self.assertTrue(any(not check['accepted'] for check in diagnostic['separation_checks']))
+        self.assertEqual(diagnostic['selected_indices'], [0, 2])
 
     def test_cloud_keeps_context_not_only_mask_points(self):
         arrays = observation()
