@@ -1,4 +1,4 @@
-"""D405 cup experiment. Preview is default; --live enables LB/A execution."""
+"""D405 cup experiment. Preview is default; --live enables direct stick/A execution."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -192,6 +192,7 @@ class Experiment:
         model_manifest = json.loads(manifest_bytes)
         atomic_json(self.directory/'session.json', dict(baseline_commit=BASELINE_COMMIT, task=TASK,
                     mode='check' if self.args.check else ('live' if self.args.live else 'preview'),
+                    requires_lb=False, input_policy='neutral_stick_then_direct_a_confirm_v1',
                     camera=self.camera.manifest, cups_fixed_per_attempt=True,
                     initial_frame=frame_payload(frame), camera_startup=frame['startup_stability'],
                     bounds_min=self.bounds_min.tolist(), bounds_max=self.bounds_max.tolist(),
@@ -200,7 +201,8 @@ class Experiment:
                     model_sources=model_manifest['sources'], expected_models=model_manifest['models'],
                     input_mapping_base_xy=self.mapping.tolist()))
         self.log('startup', robot_frame=snapshot['frame'], calibration=self.camera.manifest,
-                 gamepad=self.pad.name, fk_errors=self.validator.fk_errors)
+                 gamepad=self.pad.name, fk_errors=self.validator.fk_errors, requires_lb=False,
+                 input_policy='neutral_stick_then_direct_a_confirm_v1')
         return frame
 
     def check(self, frame):
@@ -336,7 +338,7 @@ class Experiment:
         self.attempt += 1
         atomic_json(self.directory/f'attempt-{self.attempt}.json', dict(frame_id=sample['frame']['frame_id'],
                     captured_at=sample['frame']['captured_at'], ids=self.ids, weights=self.weights, grasps=grasps))
-        self.status = 'Ready: release LB, then LB + stick; A within 5 cm of selected grasp'
+        self.status = 'Ready: center stick once, then move directly; A within 5 cm of selected grasp; LB unused'
         self.log('candidates_ready', attempt=self.attempt, frame_id=sample['frame']['frame_id'])
 
     def schedule_grasp_retry(self, sample, error, stage):

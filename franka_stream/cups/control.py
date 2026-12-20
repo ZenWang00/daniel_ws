@@ -92,6 +92,8 @@ class Controller:
         ``a_pressed`` is an edge from the input adapter. Consecutive True values
         are additionally suppressed. Gripper commands occur once on transitions;
         the caller retains/polls their action handle and supplies terminal status.
+        ``enabled`` means the input has synchronized and centered, not that LB
+        is held. A reset still interrupts an in-progress action.
         """
         measured = np.asarray(snapshot["pose"], dtype=float)
         if measured.shape != (7,) or not np.isfinite(measured).all():
@@ -127,7 +129,7 @@ class Controller:
         if self.phase == "initial_cancelling":
             if status in ("cancelled", "succeeded", "rejected") or (status == "failed" and not feedback.get("error")):
                 self.phase = "approach"
-                self._initial_rearm = bool(enabled)
+                self._initial_rearm = True
                 return self._result(measured)
             if status in ("timeout", "error", "failed"):
                 self.phase = "fault"
@@ -135,9 +137,16 @@ class Controller:
             return self._result(self.hold_pose)
         if self.phase == "approach" and self._needs_open:
             if not enabled:
-                self._initial_rearm = False
                 return self._result(measured)
             if self._initial_rearm:
+                # After cancellation, center once before a new user command;
+                # no LB release/press cycle is part of this experiment.
+                if not np.any(u) and not edge:
+                    self._initial_rearm = False
+                return self._result(measured)
+            # Input readiness alone must not open the hand as initialization
+            # finishes. Wait for an intentional stick movement or a fresh A.
+            if not np.any(u) and not edge:
                 return self._result(measured)
             width, age = snapshot.get("width"), snapshot.get("width_age", float("inf"))
             if width is None or not np.isfinite([width, age]).all() or age > .5 or not 0 <= width <= .081:
@@ -153,7 +162,7 @@ class Controller:
             self._needs_open = False
 
         if self.phase in ("advancing", "closing") and not enabled:
-            return self._abort(measured, "deadman_released", cancel=self.phase == "closing")
+            return self._abort(measured, "input_not_ready", cancel=self.phase == "closing")
         if self.phase == "waiting_cancel":
             if status in ("cancelled", "succeeded", "rejected") or (status == "failed" and not feedback.get("error")):
                 self.phase = "aborting_open"
@@ -195,7 +204,7 @@ class Controller:
             if not edge:
                 return self._result(pose)
             if not enabled or not self.capture_state["ready"]:
-                self.last_error = "deadman_released" if not enabled else "outside_capture_sphere"
+                self.last_error = "input_not_ready" if not enabled else "outside_capture_sphere"
                 return self._result(pose, event="capture_rejected")
             self.last_error = None
             self.core.begin_capture(measured, self.core.current_index)

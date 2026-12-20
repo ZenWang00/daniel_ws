@@ -70,6 +70,21 @@ def test_full_state_keeps_q_pose_and_actual_tool_transform_in_one_sample():
     with pytest.raises(RuntimeError, match="base frame"): r.snapshot()
 
 
+@pytest.mark.parametrize('changed', [
+    {'age': .201}, {'errors': ['communication_constraints_violation']}, {'robot_mode': 4},
+])
+def test_direct_cup_input_cannot_publish_through_robot_state_faults(changed):
+    r = bare_robot()
+    state = dict(age=0., errors=[], robot_mode=2, pose=np.array([.4, 0., .3, 0., 0., 0., 1.]))
+    state.update(changed)
+    r.snapshot = lambda: state
+    published = []
+    r._publisher = NS(publish=published.append)
+    with pytest.raises(RuntimeError, match='Robot state is stale or the controller is not ready'):
+        r.send_pose(state['pose'])
+    assert published == []
+
+
 def test_cancel_before_goal_ack_is_latched_and_waits_for_result():
     r = bare_robot()
     send = Future()

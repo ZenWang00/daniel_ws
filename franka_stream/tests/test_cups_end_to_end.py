@@ -13,13 +13,14 @@ import numpy as np
 from cups.ipc import serve, atomic_json, _save_arrays
 from cups.grasp_selection import NoFeasibleGraspError, build_cloud
 from cups.run import Experiment
+from cups.input import InputGate
 from cups.vision_worker import frame_digest, frame_from_request
 
 
 class EndToEndTests(unittest.TestCase):
     def exercise(self, live, *, check=False, mask_error=False, semantic_error=False, no_points=False,
                  initial_failures=0, retry_failures=0, cloud_failures=0, invalid_tracks=0,
-                 empty_detection=False):
+                 empty_detection=False, toggle_lb=False):
         with tempfile.TemporaryDirectory() as directory:
             args = argparse.Namespace(session=directory, calibration='unused', device='unused',
                 api_config=None, live=live, check=check, headless=True,
@@ -100,12 +101,13 @@ class EndToEndTests(unittest.TestCase):
 
             class Pad:
                 name = 'test-xbox'
-                def __init__(self, device): self.counts = {}; self.total = 0
+                def __init__(self, device):
+                    self.counts = {}; self.total = 0; self.gate = InputGate()
                 def __enter__(self): return self
                 def read(self):
                     self.total += 1
                     if experiment.controller is None:
-                        return dict(stick=np.zeros(2), enabled=False, a_pressed=False)
+                        return self.gate.update([0., 0.], False, False)
                     if experiment.controller.phase == 'held_unverified':
                         raise KeyboardInterrupt
                     if not live and self.total > 50:
@@ -115,7 +117,9 @@ class EndToEndTests(unittest.TestCase):
                     attempt = experiment.attempt
                     self.counts[attempt] = self.counts.get(attempt, 0)+1
                     tick = self.counts[attempt]
-                    return dict(stick=np.zeros(2), enabled=tick >= 2, a_pressed=tick == 3)
+                    # Exercise the real gate through approach, closure and retry,
+                    # either never touching LB or repeatedly pressing/releasing it.
+                    return self.gate.update([0., 0.], bool(toggle_lb and tick % 2), tick == 3)
                 def close(self): pass
 
             def vision(op, payload, arrays):
@@ -243,6 +247,9 @@ class EndToEndTests(unittest.TestCase):
                     self.assertIs(frame, selected_frame[0])
                     self.assertGreater(frame['frame_id'], 1)
                     self.assertTrue(any(i < frame['frame_id'] for i in preview_frames))
+                    session = json.loads((Path(directory)/'session.json').read_text())
+                    self.assertFalse(session['requires_lb'])
+                    self.assertEqual(session['input_policy'], 'neutral_stick_then_direct_a_confirm_v1')
                     recorded = json.loads((Path(directory)/'initial_frame.json').read_text())
                     self.assertEqual(recorded['frame_id'], frame['frame_id'])
                     self.assertEqual(recorded['captured_at'], frame['captured_at'])
@@ -372,6 +379,9 @@ class EndToEndTests(unittest.TestCase):
 
     def test_live_adapter_empty_retry_retains_semantics_then_holds_unverified(self):
         self.exercise(True)
+
+    def test_lb_toggling_does_not_abort_live_capture_or_empty_retry(self):
+        self.exercise(True, toggle_lb=True)
 
     def test_check_exercises_all_masks_without_either_vlm_call(self):
         self.exercise(False, check=True)

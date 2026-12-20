@@ -89,10 +89,11 @@ def test_closure_is_once_and_completed_action_has_unverified_identity():
     assert result["phase"] == "held_unverified" and result["gripper"] is None
 
 
-def test_lb_waits_for_cancel_terminal_before_open_and_new_a():
+def test_input_reset_waits_for_cancel_terminal_before_open_and_new_a():
     c, state = closing_controller()
     result = c.step([0,0], False, False, state)
     assert result["phase"] == "waiting_cancel" and result["gripper"]["kind"] == "cancel"
+    assert result["error"] == "input_not_ready"
     assert c.step([0,0], True, True, state)["gripper"] is None
     result = c.step([0,0], False, False, state, {"status": "cancelled"})
     assert result["phase"] == "aborting_open" and result["gripper"]["kind"] == "open"
@@ -131,13 +132,18 @@ def test_capture_route_requires_measured_waypoints_in_original_order():
     assert abs(target[0]-start[0]) <= .015 + 1e-12
 
 
-def test_live_opens_initially_closed_hand_once_only_after_lb_and_holds_arm():
+@pytest.mark.parametrize("stick,a_pressed", [([1,0],False),([0,0],True)])
+def test_live_opens_initially_closed_hand_once_after_user_command_and_holds_arm(stick,a_pressed):
     c = Controller([grasp()], [1.], [1,0,0], ensure_open=True)
     state = {"pose":np.array([.37,0,.3,0,0,0,1.]), "width":.02, "width_age":0.}
     result = c.step([1,0], False, False, state)
     assert result["gripper"] is None and result["phase"] == "approach"
     np.testing.assert_array_equal(result["pose"],state["pose"])
-    result = c.step([1,0], False, True, state)
+    for _ in range(3):
+        result = c.step([0,0], False, True, state)
+        assert result["gripper"] is None and result["phase"] == "approach"
+        np.testing.assert_array_equal(result["pose"], state["pose"])
+    result = c.step(stick, a_pressed, True, state)
     assert result["phase"] == "initial_opening" and result["gripper"] == {"kind":"open","width":.08}
     np.testing.assert_array_equal(result["pose"],state["pose"])
     assert c.step([1,0], False, True, state)["gripper"] is None
@@ -157,18 +163,20 @@ def test_live_unknown_initial_width_faults_without_arm_or_gripper_motion(width,a
     np.testing.assert_array_equal(result["pose"],state["pose"])
 
 
-def test_initial_open_cancel_waits_for_terminal_and_requires_fresh_lb_cycle():
+def test_initial_open_cancel_waits_for_terminal_and_neutral_then_new_command():
     c = Controller([grasp()], [1.], [1,0,0], ensure_open=True)
     state = {"pose":np.array([.37,0,.3,0,0,0,1.]), "width":.02, "width_age":0.}
-    c.step([0,0],False,True,state)
+    c.step([1,0],False,True,state)
     result = c.step([0,0],False,False,state)
     assert result["phase"] == "initial_cancelling" and result["gripper"]["kind"] == "cancel"
     assert c.step([0,0],False,True,state)["gripper"] is None
     result = c.step([0,0],False,True,state,{"status":"cancelled"})
     assert result["phase"] == "approach" and result["gripper"] is None
     assert c.step([1,0],True,True,state)["gripper"] is None
-    c.step([0,0],False,False,state)
-    result = c.step([0,0],False,True,state)
+    # Resynchronization does not need an additional disable/enable (LB) cycle.
+    assert c.step([0,0],False,True,state)["gripper"] is None
+    assert c.step([0,0],False,True,state)["gripper"] is None
+    result = c.step([1,0],False,True,state)
     assert result["phase"] == "initial_opening" and result["gripper"]["kind"] == "open"
 
 

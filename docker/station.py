@@ -376,7 +376,7 @@ def run_cups(args, env):
     processes = []
     logs = []
     runtime = None
-    print(f'[daniel-cups] {"LIVE (LB/A required)" if args.live else "CHECK" if args.check else "PREVIEW"}; logs: {session}', flush=True)
+    print(f'[daniel-cups] {"LIVE (direct stick; A confirms capture; LB not required)" if args.live else "CHECK" if args.check else "PREVIEW"}; logs: {session}', flush=True)
     try:
         for service in ('vision', 'grasp'):
             name = f'daniel-cups-{token}-{service}'
@@ -500,7 +500,7 @@ def main(argv=None):
     p.add_argument('--calibration', required=True, help='Existing calibration JSON inside the workspace')
     p.add_argument('--api-config', help='Local API configuration file inside the workspace')
     mode = p.add_mutually_exclusive_group()
-    mode.add_argument('--live', action='store_true', help='Enable robot commands behind the original LB/A gates')
+    mode.add_argument('--live', action='store_true', help='Enable direct joystick control and A-confirmed capture; LB is not required')
     mode.add_argument('--check', action='store_true', help='Read-only device/model/ROS interface checks')
     p.add_argument('--headless', action='store_true', help='Disable the X11 window')
     p.add_argument('--bounds-min', type=float, nargs=3, metavar=('X', 'Y', 'Z'),

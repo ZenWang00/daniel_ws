@@ -90,7 +90,8 @@ def render(frame, *, ids=(), points=None, grasps=(), confidence=None, selected=N
         if xy is not None and 0 <= xy[0] < w and 0 <= xy[1] < h:
             cv2.circle(image, xy, 6, c, -1, cv2.LINE_AA)
             text(f'#{identifier}', (xy[0]+8, xy[1]-8), c)
-    text(('LIVE' if live else 'PREVIEW - no commands') + f' | {phase} | LB={int(enabled)}', (12, 24))
+    input_status = 'ready' if enabled else 'center stick'
+    text(('LIVE' if live else 'PREVIEW - no commands') + f' | {phase} | input: {input_status}', (12, 24))
     text(status[:155], (12, 48), (150, 240, 255), .45)
     if tracking_age is not None:
         text(f'keypoint observation age {tracking_age:.2f}s', (12, 70), scale=.4)
@@ -113,5 +114,5 @@ def render(frame, *, ids=(), points=None, grasps=(), confidence=None, selected=N
         c = (70, 90, 255) if i == 0 else (90, 255, 90)
         cv2.arrowedLine(image, tuple(origin), tuple(end), c, 2, cv2.LINE_AA, tipLength=.2)
         text(label, tuple(end+[5, -6]), c, .38)
-    text('LB enable | A capture | Q exit', (12, h-12), scale=.43)
+    text('Stick move | A capture | Q/Esc exit', (12, h-12), scale=.43)
     return image

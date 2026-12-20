@@ -11,7 +11,7 @@ import numpy as np
 
 from cups.camera import rectification_map, raster_depth
 from cups.display import project, input_mapping, input_axis_pixels, render
-from cups.input import InputGate
+from cups.input import InputGate, CupPad, EVENT, BUTTON, AXIS
 from cups.ipc import WorkerClient, WorkerError, serve
 from cups.run import observation, usable_observation, load_api_config, Experiment, main
 
@@ -73,35 +73,70 @@ class CameraGeometryTests(unittest.TestCase):
 
 
 class GamepadGateTests(unittest.TestCase):
-    def test_lb_release_required_and_a_is_a_new_enabled_edge(self):
+    def test_centering_required_and_a_is_a_fresh_edge_without_lb(self):
         gate = InputGate()
-        self.assertFalse(gate.update([1, 0], True, True)['enabled'])
+        blocked = gate.update([1, 0], False, True)
+        self.assertFalse(blocked['enabled'])
+        np.testing.assert_array_equal(blocked['stick'], [0, 0])
+        self.assertTrue(gate.update([0, 0], False, True)['enabled'])
+        self.assertFalse(gate.update([0, 0], False, True)['a_pressed'])
         gate.update([0, 0], False, False)
-        self.assertFalse(gate.update([0, 0], True, True)['a_pressed'])
-        gate.update([0, 0], True, False)
-        self.assertTrue(gate.update([0, 0], True, True)['a_pressed'])
-        self.assertFalse(gate.update([0, 0], True, True)['a_pressed'])
+        self.assertTrue(gate.update([0, 0], False, True)['a_pressed'])
+        self.assertFalse(gate.update([0, 0], False, True)['a_pressed'])
 
     def test_original_deadzone_and_right_forward_order(self):
         gate = InputGate()
         gate.update([0, 0], False, False)
-        output = gate.update([.55, -.55], True, False)
+        output = gate.update([.55, -.55], False, False)
         np.testing.assert_allclose(output['stick'], [.5, -.5])
         np.testing.assert_array_equal(gate.update([.09, -.1], True, False)['stick'], [0, 0])
 
-    def test_brief_lb_release_is_not_hidden_by_repress_in_same_batch(self):
+    def test_lb_can_stay_held_or_toggle_without_changing_input(self):
         gate = InputGate()
-        gate.update([0, 0], False, False)
-        gate.update([0, 0], True, False)
-        self.assertFalse(gate.update([1, 0], True, True, interrupted=True)['enabled'])
-        self.assertFalse(gate.update([1, 0], True, True)['a_pressed'])
+        self.assertTrue(gate.update([0, 0], True, False)['enabled'])
+        for lb in (True, False, True, False):
+            output = gate.update([.55, -.55], lb, False)
+            self.assertTrue(output['enabled'])
+            self.assertFalse(output['reset'])
+            np.testing.assert_allclose(output['stick'], [.5, -.5])
+        self.assertTrue(gate.update([0, 0], False, True)['a_pressed'])
 
-    def test_resync_cannot_rearm_held_lb_or_trigger_held_a(self):
+    def test_resync_requires_neutral_and_does_not_trigger_held_a(self):
         gate = InputGate()
         gate.update([0, 0], False, False)
-        gate.update([0, 0], True, False)
-        self.assertFalse(gate.update([0, 0], True, True, reset=True)['enabled'])
-        self.assertFalse(gate.update([0, 0], True, True)['enabled'])
+        self.assertFalse(gate.update([1, 0], False, True, reset=True, edge=True)['enabled'])
+        self.assertFalse(gate.update([1, 0], False, True)['enabled'])
+        output = gate.update([0, 0], False, True)
+        self.assertTrue(output['enabled'])
+        self.assertFalse(output['a_pressed'])
+        gate.update([0, 0], False, False)
+        self.assertTrue(gate.update([0, 0], False, True)['a_pressed'])
+
+    def test_short_a_tap_in_one_read_is_preserved_without_lb(self):
+        gate = InputGate()
+        gate.update([0, 0], False, False)
+        self.assertTrue(gate.update([0, 0], False, False, edge=True)['a_pressed'])
+        self.assertFalse(gate.update([0, 0], False, False, edge=False)['a_pressed'])
+
+    def test_real_event_batch_ignores_lb_release_and_accepts_a(self):
+        pad = CupPad('unused')
+        pad.fd = 123
+        pad._x, pad._y, pad._a, pad._lb = 0, 1, 0, 4
+        pad.axes, pad.buttons = {0: 0., 1: 0.}, {0: False, 4: False}
+        pad._in_init = False
+        pad.gate.update([0, 0], False, False)
+        batch = (EVENT.pack(1, 18022, AXIS, 0) + EVENT.pack(2, 1, BUTTON, 4)
+                 + EVENT.pack(3, 0, BUTTON, 4) + EVENT.pack(4, 1, BUTTON, 0))
+        with patch('cups.input.os.read', side_effect=[batch, BlockingIOError()]):
+            output = pad.read()
+        self.assertTrue(output['enabled'])
+        self.assertTrue(output['a_pressed'])
+        self.assertFalse(output['reset'])
+        self.assertFalse(output['lb'])
+        self.assertGreater(output['stick'][0], .49)
+        with patch('cups.input.os.read', return_value=b''):
+            with self.assertRaises(OSError):
+                pad.read()
 
 
 class SnapshotTests(unittest.TestCase):
