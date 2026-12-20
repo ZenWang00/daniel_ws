@@ -13,6 +13,7 @@ import numpy as np
 
 from . import BASELINE_COMMIT
 from .camera import D405
+from .control_diagnostics import ControlTrace
 from .display import render, input_mapping
 from .input import CupPad, InputGate
 from .ipc import WorkerClient, atomic_json
@@ -85,6 +86,8 @@ class Experiment:
         self.grasp_retry_message = None
         self.mapping = None
         self.last_logged = None
+        self.control_trace = ControlTrace()
+        self.failure = None
         self.bounds_min = np.asarray(args.bounds_min, dtype=float)
         self.bounds_max = np.asarray(args.bounds_max, dtype=float)
         if np.any(self.bounds_min >= self.bounds_max):
@@ -484,19 +487,35 @@ class Experiment:
         previous_tick = None
         while True:
             started = time.monotonic()
+            self.control_trace.begin_tick(started, time.time(),
+                None if previous_tick is None else started-previous_tick)
+            self.control_trace.update(location='control_watchdog', phase=self.controller.phase)
             if self.args.live and previous_tick is not None and started-previous_tick > .2:
                 raise RuntimeError('Control loop missed the controller watchdog interval')
             previous_tick = started
+            self.control_trace.update(location='read_input')
             state = self.pad.read()
+            self.control_trace.update(input=state, location='read_robot_state')
             snapshot = self.robot.snapshot()
+            self.control_trace.update(robot_snapshot=snapshot)
             if snapshot['age'] > .2:
-                raise RuntimeError('Measured Franka state is stale; stopped sending targets')
+                from .robot import RobotStateError
+                raise RobotStateError(snapshot, ('state_stale',))
+            self.control_trace.update(location='read_camera')
             frame = self.camera.latest()
+            if frame is not None:
+                self.control_trace.update(camera=dict(frame_id=frame['frame_id'],
+                    captured_at=frame['captured_at'], age=started-frame['captured_at']))
             if frame is None or started-frame['captured_at'] > 1.:
                 raise RuntimeError('D405 stream is stale; stopped sending targets')
+            self.control_trace.update(location='gripper_feedback')
             feedback = self.robot.gripper_poll(self.handle) if self.handle is not None else None
+            self.control_trace.update(gripper_feedback=feedback, location='compute_target')
             self.result = self.controller.step(state['stick'], state['a_pressed'] and self.args.live,
                                                 state['enabled'], snapshot, feedback)
+            route = getattr(getattr(self.controller, 'core', None), 'capture_route', None)
+            self.control_trace.update(result=self.result, phase=self.result['phase'],
+                                      route_stage=getattr(route, 'stage', None))
             if self.result['phase'] == 'fault':
                 raise RuntimeError(self.result.get('error') or 'Cup controller fault')
             command = self.result['gripper']
@@ -504,18 +523,25 @@ class Experiment:
                 pose = self.result['pose']
                 if self.result['phase'] == 'approach' and not state['enabled']:
                     pose = snapshot['pose']
+                self.control_trace.update(location='validate_target', effective_target=pose)
                 if (np.any(pose[:3] < self.bounds_min) or np.any(pose[:3] > self.bounds_max)):
                     raise RuntimeError('Target is outside the configured Franka workspace')
+                self.control_trace.update(location='publish_target')
+                self.control_trace.target_attempt(pose, time.monotonic())
                 self.robot.send_pose(pose)
+                self.control_trace.target_published(time.monotonic())
                 if command:
+                    self.control_trace.update(location='gripper_command', gripper_submitted=False)
                     if command['kind'] == 'cancel':
                         if self.handle is not None:
                             self.robot.gripper_cancel(self.handle)
+                            self.control_trace.update(gripper_submitted=True)
                     else:
                         if self.handle is not None and (feedback is None or feedback['status'] == 'pending'):
                             raise RuntimeError('Refusing overlapping gripper commands')
                         self.handle = self.robot.gripper_start(command['kind'], width=command['width'],
                                                                force=command.get('force', 20.))
+                        self.control_trace.update(gripper_submitted=True)
             elif state['a_pressed']:
                 self.log('preview_a', capture_state=self.result['capture_state'], robot_commands_sent=False)
             event_key = (self.result['phase'], self.result.get('event'), self.result.get('error'))
@@ -526,6 +552,7 @@ class Experiment:
             self.status = self.result.get('error') or self.result['phase']
             if self.result['phase'] == 'held_unverified':
                 self.status = 'Gripper reports completion; intended cup identity is unverified'
+            self.control_trace.update(location='poll_workers')
             tracked = self.vision.poll()
             if tracked is not None:
                 self.sample = observation(pending_frame, tracked, self.ids)
@@ -560,9 +587,31 @@ class Experiment:
                 self.status = ('Checking FR3 endpoint IK' if selection_future is not None else
                                'Generating fixed grasps for this attempt' if detection_sample is not None else
                                self.grasp_retry_message or 'Waiting for valid tracked RGB-D')
+            self.control_trace.update(location='render')
             self.show(frame, state)
             self.camera.latest()  # Surface capture-thread errors even if rendering is disabled.
             time.sleep(max(0., period-(time.monotonic()-started)))
+
+    def remember_failure(self, error):
+        # Capture clocks now; defer serialization/disk I/O until robot cleanup.
+        self.failure = (error, time.monotonic(), time.time())
+
+    def save_failure(self):
+        if self.failure is None:
+            return
+        error, now, wall_time = self.failure
+        try:
+            report = self.control_trace.failure(error, now, wall_time)
+            report.update(live=self.args.live, status=self.status, baseline_commit=BASELINE_COMMIT)
+            atomic_json(self.directory/'fault.json', report)
+            self.log('error', error=f'{type(error).__name__}: {error}', fault_file='fault.json',
+                     failure_time=now, failure_wall_time=wall_time,
+                     target_attempt_count=report['target_attempt_count'],
+                     target_publish_count=report['target_publish_count'])
+            print(f'Failure diagnostics: {self.directory / "fault.json"}', file=sys.stderr, flush=True)
+        except Exception as diagnostic_error:
+            # A full disk must not mask the original fault or interrupt cleanup.
+            print(f'Could not save failure diagnostics: {diagnostic_error}', file=sys.stderr, flush=True)
 
     def close(self):
         if self.closed:
@@ -575,7 +624,12 @@ class Experiment:
                     resource.close()
                 except Exception as error:
                     print(f'Cleanup {label}: {error}', file=sys.stderr, flush=True)
-                    self.log('cleanup_error', resource=label, error=str(error))
+                    try:
+                        self.log('cleanup_error', resource=label, error=str(error))
+                    except Exception:
+                        pass
+            if label == 'robot':
+                self.save_failure()
         self.pool.shutdown(wait=False, cancel_futures=True)
         (self.directory/'stop').touch()
         self.events.close()
@@ -614,7 +668,7 @@ def main(argv=None):
         print('Cup experiment stopped; no automatic release or recovery.', flush=True)
         return 130
     except Exception as error:
-        experiment.log('error', error=f'{type(error).__name__}: {error}')
+        experiment.remember_failure(error)
         print(f'Cup experiment stopped: {type(error).__name__}: {error}', file=sys.stderr, flush=True)
         return 1
     finally:

@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cups.robot import Robot, GripperHandle
+from cups.robot import Robot, GripperHandle, RobotStateError, check_robot_state
 
 
 class Future:
@@ -63,6 +63,9 @@ def test_full_state_keeps_q_pose_and_actual_tool_transform_in_one_sample():
     np.testing.assert_allclose(state["q"], [.1,.2,.3,.4,.5,.6,.7])
     np.testing.assert_allclose(state["F_T_EE"][:3,3], [0,0,.1034])
     assert state["age"] == 0. and state["width_age"] == pytest.approx(.1)
+    for field in ('dq', 'dq_d', 'last_motion_errors', 'control_command_success_rate',
+                  'source_stamp', 'robot_time'):
+        assert state[field] is None
     state["q"][0] = 9.
     assert r.snapshot()["q"][0] == .1
     bad = state_message(); bad.o_t_ee.header.frame_id = "map"
@@ -83,6 +86,102 @@ def test_direct_cup_input_cannot_publish_through_robot_state_faults(changed):
     with pytest.raises(RuntimeError, match='Robot state is stale or the controller is not ready'):
         r.send_pose(state['pose'])
     assert published == []
+
+
+def test_guard_reports_all_reasons_and_retains_the_rejected_sample():
+    r = bare_robot()
+    state = dict(age=.251, robot_mode=4, errors=['communication_constraints_violation'],
+                 pose=np.array([.4, 0., .3, 0., 0., 0., 1.]), q=np.arange(7.),
+                 last_motion_errors=['joint_velocity_violation'],
+                 source_stamp={'sec': 5, 'nanosec': 12})
+    r.snapshot = lambda: state
+    published = []
+    r._publisher = NS(publish=published.append)
+    with pytest.raises(RobotStateError) as caught:
+        r.send_pose(state['pose'])
+    error = caught.value
+    assert error.reasons == ('state_stale', 'robot_errors', 'mode_not_ready')
+    assert 'state_age_s=0.251' in str(error)
+    assert 'robot_mode=4' in str(error)
+    assert 'communication_constraints_violation' in str(error)
+    assert published == []
+    state['errors'].clear()
+    state['last_motion_errors'].clear()
+    state['pose'][0] = 9.
+    state['q'][0] = 99.
+    state['source_stamp']['sec'] = 100
+    assert error.robot_snapshot['errors'] == ['communication_constraints_violation']
+    assert error.robot_snapshot['last_motion_errors'] == ['joint_velocity_violation']
+    assert error.robot_snapshot['pose'][0] == .4
+    assert error.robot_snapshot['q'][0] == 0.
+    assert error.robot_snapshot['source_stamp'] == {'sec': 5, 'nanosec': 12}
+
+
+@pytest.mark.parametrize('mode', [1, 2])
+def test_motion_guard_keeps_existing_age_boundary_and_allowed_modes(mode):
+    # Diagnostic history and success rate do not silently introduce new gates.
+    state = dict(age=.2, robot_mode=mode, errors=[],
+                 last_motion_errors=['communication_constraints_violation'],
+                 control_command_success_rate=0.)
+    check_robot_state(state)
+    state['age'] = .200001
+    with pytest.raises(RobotStateError) as caught:
+        check_robot_state(state)
+    assert caught.value.reasons == ('state_stale',)
+
+
+def test_optional_message_diagnostics_preserve_order_source_time_and_history():
+    r = bare_robot()
+    msg = state_message()
+    msg.header = NS(stamp=NS(sec=1797787236, nanosec=123456789))
+    msg.time = 12.345
+    msg.control_command_success_rate = .987
+    msg.last_motion_errors = NS(communication_constraints_violation=True,
+                               joint_velocity_violation=False,
+                               get_fields_and_field_types=lambda: {
+                                   'communication_constraints_violation': 'boolean',
+                                   'joint_velocity_violation': 'boolean'})
+    msg.measured_joint_state.velocity = np.arange(7., 0., -1.)
+    msg.desired_joint_state = NS(name=[f'fr3_joint{i}' for i in range(1, 8)],
+                                 velocity=np.arange(11., 18.))
+    r._on_state(msg)
+    state = r.snapshot()
+    np.testing.assert_array_equal(state['dq'], np.arange(1., 8.))
+    np.testing.assert_array_equal(state['dq_d'], np.arange(11., 18.))
+    assert state['source_stamp'] == {'sec': 1797787236, 'nanosec': 123456789}
+    assert state['robot_time'] == 12.345
+    assert state['control_command_success_rate'] == .987
+    assert state['last_motion_errors'] == ['communication_constraints_violation']
+    check_robot_state(state)  # A historical error does not reject a healthy sample.
+    msg.measured_joint_state.velocity[:] = 99.
+    state['dq'][:] = 88.
+    state['dq_d'][:] = 77.
+    state['source_stamp']['sec'] = -1
+    state['last_motion_errors'].clear()
+    state['errors'].append('not_a_real_error')
+    fresh = r.snapshot()
+    np.testing.assert_array_equal(fresh['dq'], np.arange(1., 8.))
+    np.testing.assert_array_equal(fresh['dq_d'], np.arange(11., 18.))
+    assert fresh['source_stamp']['sec'] == 1797787236
+    assert fresh['last_motion_errors'] == ['communication_constraints_violation']
+    assert fresh['errors'] == []
+
+
+def test_invalid_optional_diagnostics_do_not_discard_valid_robot_state():
+    r = bare_robot()
+    msg = state_message()
+    msg.measured_joint_state.velocity = [0.]
+    msg.desired_joint_state = NS(name=['other'], velocity=[1.])
+    msg.time = float('nan')
+    msg.control_command_success_rate = float('inf')
+    msg.last_motion_errors = NS()
+    msg.header = NS(stamp=NS(sec=float('nan'), nanosec=0))
+    r._on_state(msg)
+    state = r.snapshot()
+    for field in ('dq', 'dq_d', 'robot_time', 'control_command_success_rate',
+                  'last_motion_errors', 'source_stamp'):
+        assert state[field] is None
+    check_robot_state(state)
 
 
 def test_cancel_before_goal_ack_is_latched_and_waits_for_result():

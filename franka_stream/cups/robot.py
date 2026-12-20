@@ -4,6 +4,7 @@ Preview constructs subscriptions only. No target publisher or action client is
 created until explicitly requested with ``live=True``.
 """
 from dataclasses import dataclass
+from copy import deepcopy
 import threading
 import time
 
@@ -25,6 +26,76 @@ def pose_matrix(pose):
     result = np.eye(4)
     result[:3, :3] = Rotation.from_quat(pose[3:]).as_matrix()
     result[:3, 3] = pose[:3]
+    return result
+
+
+class RobotStateError(RuntimeError):
+    """A failed motion gate with the exact sample used to reject the command."""
+
+    def __init__(self, state, reasons):
+        self.robot_snapshot = deepcopy(state)
+        self.reasons = tuple(reasons)
+        super().__init__(
+            "Robot state is stale or the controller is not ready: "
+            f"reasons={','.join(self.reasons)}; state_age_s={state['age']!r}; "
+            f"robot_mode={state['robot_mode']}; robot_errors={state['errors']!r}")
+
+
+def check_robot_state(state):
+    """Apply the existing motion gate without querying or changing the robot."""
+    reasons = []
+    if state['age'] > .2:
+        reasons.append('state_stale')
+    if state['errors']:
+        reasons.append('robot_errors')
+    if state['robot_mode'] not in (1, 2):
+        reasons.append('mode_not_ready')
+    if reasons:
+        raise RobotStateError(state, reasons)
+
+
+def _diagnostic_joint_velocity(joints):
+    """Optional velocities in fr3_joint1..7 order; never gate on telemetry."""
+    try:
+        velocity = np.asarray(joints.velocity, dtype=float)
+        names = list(joints.name)
+        expected = [f'fr3_joint{i}' for i in range(1, 8)]
+        if names:
+            if not set(expected).issubset(names):
+                return None
+            velocity = velocity[[names.index(name) for name in expected]]
+        if velocity.shape == (7,) and np.isfinite(velocity).all():
+            return velocity.copy()
+    except (AttributeError, TypeError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _optional_state_diagnostics(msg):
+    """Read extra evidence from the same message without making it mandatory."""
+    result = dict(dq=_diagnostic_joint_velocity(getattr(msg, 'measured_joint_state', None)),
+                  dq_d=_diagnostic_joint_velocity(getattr(msg, 'desired_joint_state', None)),
+                  last_motion_errors=None, control_command_success_rate=None,
+                  source_stamp=None, robot_time=None)
+    try:
+        errors = msg.last_motion_errors
+        result['last_motion_errors'] = [name for name in errors.get_fields_and_field_types()
+                                        if bool(getattr(errors, name))]
+    except (AttributeError, TypeError, ValueError):
+        pass
+    for source, target in [('control_command_success_rate', 'control_command_success_rate'),
+                           ('time', 'robot_time')]:
+        try:
+            value = float(getattr(msg, source))
+            if np.isfinite(value):
+                result[target] = value
+        except (AttributeError, TypeError, ValueError):
+            pass
+    try:
+        stamp = msg.header.stamp
+        result['source_stamp'] = dict(sec=int(stamp.sec), nanosec=int(stamp.nanosec))
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        pass
     return result
 
 
@@ -115,6 +186,7 @@ class Robot:
                       if bool(getattr(msg.current_errors, name))]
             state = dict(pose=pose, q=q, F_T_EE=f_t_ee, frame=frame,
                          robot_mode=int(msg.robot_mode), errors=errors, received_at=self.clock())
+            state.update(_optional_state_diagnostics(msg))
             with self._lock:
                 self._state, self._state_error = state, None
         except (ValueError, AttributeError, IndexError) as exc:
@@ -134,7 +206,7 @@ class Robot:
                 raise RuntimeError(self._state_error)
             if self._state is None:
                 raise RuntimeError("No measured full robot state")
-            result = {key: value.copy() if isinstance(value, np.ndarray) else value
+            result = {key: value.copy() if isinstance(value, (np.ndarray, list, dict)) else value
                       for key, value in self._state.items()}
             result.update(age=self.clock() - result["received_at"], width=self._width,
                           width_age=float("inf") if self._width_at is None else self.clock() - self._width_at)
@@ -162,8 +234,7 @@ class Robot:
     def send_pose(self, pose):
         self._require_live()
         state = self.snapshot()
-        if state["age"] > .2 or state["errors"] or state["robot_mode"] not in (1, 2):
-            raise RuntimeError("Robot state is stale or the controller is not ready")
+        check_robot_state(state)
         pose = np.asarray(pose, dtype=float)
         if pose.shape != (7,) or not np.isfinite(pose).all() or np.linalg.norm(pose[3:]) < 1e-8:
             raise ValueError("Expected a finite EE target")
