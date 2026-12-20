@@ -20,10 +20,11 @@ from cups.vision_worker import frame_digest, frame_from_request
 class EndToEndTests(unittest.TestCase):
     def exercise(self, live, *, check=False, mask_error=False, semantic_error=False, no_points=False,
                  initial_failures=0, retry_failures=0, cloud_failures=0, invalid_tracks=0,
-                 empty_detection=False, toggle_lb=False):
+                 empty_detection=False, toggle_lb=False, stick_speed=.03):
         with tempfile.TemporaryDirectory() as directory:
             args = argparse.Namespace(session=directory, calibration='unused', device='unused',
                 api_config=None, live=live, check=check, headless=True,
+                stick_speed=stick_speed,
                 bounds_min=[0., -.7, .02], bounds_max=[.85, .7, .9])
             experiment = Experiment(args)
             pose = np.array([.5, 0, .3, 0, 0, 0, 1.])
@@ -250,6 +251,7 @@ class EndToEndTests(unittest.TestCase):
                     session = json.loads((Path(directory)/'session.json').read_text())
                     self.assertFalse(session['requires_lb'])
                     self.assertEqual(session['input_policy'], 'neutral_stick_then_direct_a_confirm_v1')
+                    self.assertEqual(session['stick_speed_m_s'], stick_speed)
                     recorded = json.loads((Path(directory)/'initial_frame.json').read_text())
                     self.assertEqual(recorded['frame_id'], frame['frame_id'])
                     self.assertEqual(recorded['captured_at'], frame['captured_at'])
@@ -278,8 +280,10 @@ class EndToEndTests(unittest.TestCase):
                             experiment.initialize(frame)
                     else:
                         experiment.initialize(frame)
+                        self.assertEqual(experiment.controller.core.approach_speed, stick_speed)
                         with self.assertRaises(KeyboardInterrupt):
                             experiment.loop()
+                        self.assertEqual(experiment.controller.core.approach_speed, stick_speed)
                 if not mask_error:
                     report = json.loads((Path(directory)/'keypoint_diagnostics.json').read_text())
                     self.assertEqual(report['counts'], dict(raw_candidates=0 if no_points else 2,
@@ -379,6 +383,9 @@ class EndToEndTests(unittest.TestCase):
 
     def test_live_adapter_empty_retry_retains_semantics_then_holds_unverified(self):
         self.exercise(True)
+
+    def test_custom_stick_speed_reaches_controller_and_survives_empty_retry(self):
+        self.exercise(True, stick_speed=.01)
 
     def test_lb_toggling_does_not_abort_live_capture_or_empty_retry(self):
         self.exercise(True, toggle_lb=True)

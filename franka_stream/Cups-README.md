@@ -128,6 +128,21 @@ python3 docker/station.py cups --live --calibration camera_calibration/baselines
 候选准备完成后先将左摇杆回中一次，再直接推动左摇杆操作。**本抓杯入口不要求 LB，
 按下或松开 LB 均不影响手动移动、自动接近或夹爪闭合。** 首次推动摇杆或按下新的 A 时，
 若夹爪未张开，先张开并等待反馈，期间保持机械臂位置；仅将摇杆回中不会自动张爪。
+
+手柄目标推进参数默认 **0.03 m/s（3 cm/s）**，原三杯参数为 0.14 m/s。
+可在启动命令追加 `--stick-speed 0.01` 降为 1 cm/s；参数单位为 m/s，接受有限的
+`0 < 值 <= 0.14`。例如当前 mount04 标定下的低速启动：
+
+```bash
+python3 docker/station.py cups --live --stick-speed 0.01 --calibration camera_calibration/d405_franka_mount04_4poses_v1.json --api-config franka_stream/.env.cups
+```
+
+此参数仅调整摇杆驱动的目标推进，默认首次满推在 20 ms 内推进水平目标 0.6 mm，
+半推对应更小增量。原算法会保留未执行的目标领先量（最多 3 cm），并随接近进度调整高度和姿态，
+所以该数值不是实际末端、关节或角速度的硬限制，也不能保证不会触发已有的速度/加速度保护。
+A 确认后的自动接近参数仍为 0.04 m/s；速度配置在抓空重试后保留，
+写入 `session.json`、启动事件及 `fault.json` 的 `stick_speed_m_s`。
+
 末端距当前选中 **grasp** 不超过 5 cm 时，按新的 A 键按下沿确认；原状态机依次沿基坐标
 X、Y、Z 到 pre-grasp，再调整姿态、接近并闭合夹爪。A 在忙碌时不会提交第二次抓取。
 
@@ -211,7 +226,8 @@ X、Y、Z 到 pre-grasp，再调整姿态、接近并闭合夹爪。A 在忙碌�
 这些写入在 worker 和准备线程完成，不在实时控制循环中写文件。
 失败后保留并上传整个 session 文件夹，包含 `grasp-diagnostics/` 内的 JSON、NPZ 和图像。
 
-控制核心保持原方程与参数，包括 7 cm pre-grasp 偏移、5 cm A 门控、5 mm/3° 到位容差。
+控制核心保留原方程、7 cm pre-grasp 偏移、5 cm A 门控、5 mm/3° 到位容差；
+抓杯入口的手柄推进参数使用上方说明的低速默认值。
 FR3 校验检查实际工具变换、工作空间及两端 IK；它不宣称证明整个机械臂运动路径无碰撞。
 单 D405 版本保留 SAM/DINO/Cutie，缺少原双视角的遮挡恢复能力；丢失的点隐藏，固定候选仍保留。
 

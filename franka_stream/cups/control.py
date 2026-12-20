@@ -17,14 +17,27 @@ from ReKepLab.ReKep.cup_pair_control import CupPairControl
 from ReKepLab.ReKep.grasp_capture import assess_capture
 
 
+DEFAULT_STICK_SPEED = .03
+BASELINE_STICK_SPEED = .14
+
+
+def validate_stick_speed(value):
+    speed = float(value)
+    if not np.isfinite(speed) or not 0. < speed <= BASELINE_STICK_SPEED:
+        raise ValueError('Stick target progression speed must be finite and in (0, 0.14] m/s')
+    return speed
+
+
 class Controller:
-    def __init__(self, grasps, weights, camera_right, period=.02, *, clock=time.monotonic, ensure_open=False):
+    def __init__(self, grasps, weights, camera_right, period=.02, *, clock=time.monotonic,
+                 ensure_open=False, stick_speed=DEFAULT_STICK_SPEED):
         self.weights = np.asarray(weights, dtype=float).copy()
         self.camera_right = np.asarray(camera_right, dtype=float).copy()
         self.period = float(period)
         if not np.isfinite(period) or period <= 0:
             raise ValueError("Control period must be positive")
         self.clock = clock
+        self.stick_speed = validate_stick_speed(stick_speed)
         self.phase = "approach"
         self.retry_after = None
         self.capture_state = None
@@ -45,7 +58,8 @@ class Controller:
         self.grasps = list(grasps)
         self.core = CupPairControl(
             [g["pregrasp_pose_world"] for g in grasps],
-            [g["close_pose_world"] for g in grasps], self.weights, self.camera_right)
+            [g["close_pose_world"] for g in grasps], self.weights, self.camera_right,
+            approach_speed=self.stick_speed)
 
     def complete_retry(self, grasps, observation_time):
         """Install one attempt from a *post-opening* camera frame, keeping weights."""

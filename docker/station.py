@@ -6,6 +6,7 @@ import argparse
 import csv
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -352,6 +353,9 @@ def setup_cups(env, *, check=False):
 
 def run_cups(args, env):
     """Own this session's containers, while keeping ROS and GPU processes separate."""
+    stick_speed = float(getattr(args, 'stick_speed', .03))
+    if not math.isfinite(stick_speed) or not 0 < stick_speed <= .14:
+        raise ValueError('--stick-speed must be finite and greater than 0, up to 0.14 m/s')
     calibration = container_path(args.calibration)
     if not (ROOT / args.calibration).resolve().is_file():
         raise ValueError('Calibration file does not exist; place the existing calibration inside this workspace')
@@ -376,7 +380,7 @@ def run_cups(args, env):
     processes = []
     logs = []
     runtime = None
-    print(f'[daniel-cups] {"LIVE (direct stick; A confirms capture; LB not required)" if args.live else "CHECK" if args.check else "PREVIEW"}; logs: {session}', flush=True)
+    print(f'[daniel-cups] {"LIVE (direct stick; A confirms capture; LB not required)" if args.live else "CHECK" if args.check else "PREVIEW"}; joystick target progression={stick_speed:g} m/s; logs: {session}', flush=True)
     try:
         for service in ('vision', 'grasp'):
             name = f'daniel-cups-{token}-{service}'
@@ -397,7 +401,7 @@ def run_cups(args, env):
             if env.get(key):
                 command += ['-e', key]
         command += ['runtime', 'python', '-m', 'cups.run', '--session', mounted_session,
-                    '--calibration', calibration]
+                    '--calibration', calibration, '--stick-speed', str(stick_speed)]
         if api_config:
             command += ['--api-config', api_config]
         for option in ('bounds_min', 'bounds_max'):
@@ -503,6 +507,8 @@ def main(argv=None):
     mode.add_argument('--live', action='store_true', help='Enable direct joystick control and A-confirmed capture; LB is not required')
     mode.add_argument('--check', action='store_true', help='Read-only device/model/ROS interface checks')
     p.add_argument('--headless', action='store_true', help='Disable the X11 window')
+    p.add_argument('--stick-speed', type=float, default=.03, metavar='MPS',
+                   help='Joystick target progression in m/s (0 < MPS <= 0.14; default: 0.03); not a physical speed limit')
     p.add_argument('--bounds-min', type=float, nargs=3, metavar=('X', 'Y', 'Z'),
                    help='Minimum commanded workspace corner in Franka base metres')
     p.add_argument('--bounds-max', type=float, nargs=3, metavar=('X', 'Y', 'Z'),

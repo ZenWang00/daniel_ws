@@ -57,6 +57,59 @@ def test_number_of_cups_does_not_change_control_equations(count):
     assert result["selected"] == 0
 
 
+@pytest.mark.parametrize('speed', [None, .01, .14])
+@pytest.mark.parametrize('stick', [[1., 0.], [1., 1.], [.5, 0.]])
+def test_stick_speed_sets_first_planar_increment_without_diagonal_boost(speed, stick):
+    kwargs = {} if speed is None else dict(stick_speed=speed)
+    c = Controller([grasp()], [1.], [1, 0, 0], **kwargs)
+    measured = np.array([.2, 0., .3, 0., 0., 0., 1.])
+    result = c.step(stick, False, True, dict(pose=measured))
+    expected_speed = .03 if speed is None else speed
+    expected = np.asarray(stick) / max(1., np.linalg.norm(stick)) * expected_speed * .02
+    np.testing.assert_allclose(result['pose'][:2] - measured[:2], expected, atol=1e-15)
+    assert c.core.capture_speed == .04
+
+
+@pytest.mark.parametrize('speed', [0., -.01, float('nan'), float('inf'), float('-inf'), .141])
+def test_invalid_stick_speed_rejected(speed):
+    with pytest.raises(ValueError, match='Stick target progression speed'):
+        Controller([grasp()], [1.], [1, 0, 0], stick_speed=speed)
+
+
+def test_lower_speed_retains_original_core_equations_with_configured_parameter():
+    gs = [grasp(close=(.37, .1*i, .3), key=i) for i in range(3)]
+    c = Controller(gs, [.5, .3, .2], [1, 0, 0], stick_speed=.01)
+    expected = CupPairControl([g['pregrasp_pose_world'] for g in gs],
+                             [g['close_pose_world'] for g in gs], [.5, .3, .2],
+                             [1, 0, 0], approach_speed=.01)
+    measured = np.array([.2, -.1, .4, 0., 0., 0., 1.])
+    # Include partial progress, a stalled arm, release, and direction reversal.
+    for index, stick in enumerate([[0., 0.], [1., 0.], [1., 0.], [0., 0.], [-1., 0.], [.3, .7]]):
+        result = c.step(stick, False, True, dict(pose=measured))
+        target, _ = expected.step(stick, measured, .02)
+        np.testing.assert_allclose(result['pose'], target, atol=1e-14)
+        np.testing.assert_allclose(result['confidence'], expected.confidence, atol=1e-14)
+        assert result['selected'] == expected.current_index
+        if index != 2:
+            measured[:3] += .4 * (target[:3] - measured[:3])
+
+
+def test_stick_speed_does_not_change_a_confirmed_capture_route():
+    gs = [grasp()]
+    slow = Controller(gs, [1.], [1, 0, 0], stick_speed=.01)
+    baseline = Controller(gs, [1.], [1, 0, 0], stick_speed=.14)
+    measured = np.array([.34, .01, .3, 0., 0., 0., 1.])
+    for c in (slow, baseline):
+        c.step([0., 0.], False, True, dict(pose=measured))
+    for index in range(15):
+        a = slow.step([0., 0.], index == 0, True, dict(pose=measured))
+        b = baseline.step([0., 0.], index == 0, True, dict(pose=measured))
+        np.testing.assert_allclose(a['pose'], b['pose'], atol=1e-15)
+        assert a['phase'] == b['phase'] == 'advancing'
+        assert slow.core.capture_route.stage == baseline.core.capture_route.stage
+        measured = a['pose'].copy()
+
+
 def test_capture_checks_grasp_not_pregrasp_and_does_not_auto_lock():
     g = grasp(pre=(.3,0,.3), close=(.4,0,.3))
     c = Controller([g], [1.], [1,0,0])
@@ -69,10 +122,10 @@ def test_capture_checks_grasp_not_pregrasp_and_does_not_auto_lock():
     assert result["phase"] == "approach" and c.core.locked_index is None
 
 
-def closing_controller(clock=lambda: 20.):
+def closing_controller(clock=lambda: 20., stick_speed=.03):
     # Coincident stages allow a deterministic transition without driving hardware.
     g = grasp(pre=(.37,0,.3), close=(.37,0,.3))
-    c = Controller([g], [1.], [1,0,0], clock=clock)
+    c = Controller([g], [1.], [1,0,0], clock=clock, stick_speed=stick_speed)
     snapshot = {"pose": np.array(g["close_pose_world"])}
     c.step([0,0], False, True, snapshot)
     result = c.step([0,0], True, True, snapshot)
@@ -113,6 +166,16 @@ def test_empty_retry_requires_completed_open_and_new_frame_and_same_ids():
     c.complete_retry(c.grasps, 21.)
     assert c.phase == "approach" and c.weights.tolist() == [1.]
 
+
+def test_empty_grasp_retry_preserves_custom_stick_speed():
+    c, state = closing_controller(stick_speed=.01)
+    c.step([0, 0], False, True, state, dict(status='failed', error=''))
+    c.step([0, 0], False, True, state, dict(status='succeeded'))
+    old_core = c.core
+    c.complete_retry(c.grasps, 21.)
+    assert c.core is not old_core
+    assert c.core.approach_speed == .01
+    assert c.core.capture_speed == .04
 
 @pytest.mark.parametrize("status,error", [("timeout", "late"),("rejected", "no"),("failed", "network failure")])
 def test_transport_errors_never_become_empty_grasps(status, error):

@@ -14,6 +14,7 @@ import numpy as np
 from . import BASELINE_COMMIT
 from .camera import D405
 from .control_diagnostics import ControlTrace
+from .control import DEFAULT_STICK_SPEED, validate_stick_speed
 from .display import render, input_mapping
 from .input import CupPad, InputGate
 from .ipc import WorkerClient, atomic_json
@@ -65,6 +66,7 @@ def usable_observation(sample):
 class Experiment:
     def __init__(self, args):
         self.args = args
+        self.stick_speed = validate_stick_speed(getattr(args, 'stick_speed', DEFAULT_STICK_SPEED))
         self.directory = Path(args.session)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.camera = self.robot = self.pad = None
@@ -196,6 +198,7 @@ class Experiment:
         atomic_json(self.directory/'session.json', dict(baseline_commit=BASELINE_COMMIT, task=TASK,
                     mode='check' if self.args.check else ('live' if self.args.live else 'preview'),
                     requires_lb=False, input_policy='neutral_stick_then_direct_a_confirm_v1',
+                    stick_speed_m_s=self.stick_speed,
                     camera=self.camera.manifest, cups_fixed_per_attempt=True,
                     initial_frame=frame_payload(frame), camera_startup=frame['startup_stability'],
                     bounds_min=self.bounds_min.tolist(), bounds_max=self.bounds_max.tolist(),
@@ -205,6 +208,7 @@ class Experiment:
                     input_mapping_base_xy=self.mapping.tolist()))
         self.log('startup', robot_frame=snapshot['frame'], calibration=self.camera.manifest,
                  gamepad=self.pad.name, fk_errors=self.validator.fk_errors, requires_lb=False,
+                 stick_speed_m_s=self.stick_speed,
                  input_policy='neutral_stick_then_direct_a_confirm_v1')
         return frame
 
@@ -330,7 +334,7 @@ class Experiment:
         from .control import Controller
         if self.controller is None:
             self.controller = Controller(grasps, self.weights, sample['frame']['arrays']['T_base_camera'][:3, 0],
-                                         ensure_open=self.args.live)
+                                         ensure_open=self.args.live, stick_speed=self.stick_speed)
             self.pad.gate = InputGate()
         else:
             self.controller.complete_retry(grasps, sample['frame']['captured_at'])
@@ -602,7 +606,8 @@ class Experiment:
         error, now, wall_time = self.failure
         try:
             report = self.control_trace.failure(error, now, wall_time)
-            report.update(live=self.args.live, status=self.status, baseline_commit=BASELINE_COMMIT)
+            report.update(live=self.args.live, status=self.status, baseline_commit=BASELINE_COMMIT,
+                          stick_speed_m_s=self.stick_speed)
             atomic_json(self.directory/'fault.json', report)
             self.log('error', error=f'{type(error).__name__}: {error}', fault_file='fault.json',
                      failure_time=now, failure_wall_time=wall_time,
@@ -648,6 +653,8 @@ def main(argv=None):
     mode.add_argument('--check', action='store_true')
     parser.add_argument('--headless', action='store_true')
     parser.add_argument('--device', default='/dev/input/js0')
+    parser.add_argument('--stick-speed', type=validate_stick_speed, default=DEFAULT_STICK_SPEED,
+                        metavar='MPS', help='Joystick target progression in (0, 0.14] m/s (default: 0.03)')
     parser.add_argument('--bounds-min', nargs=3, type=float, default=[0., -.7, .02])
     parser.add_argument('--bounds-max', nargs=3, type=float, default=[.85, .7, .90])
     args = parser.parse_args(argv)
