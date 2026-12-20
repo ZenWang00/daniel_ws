@@ -43,7 +43,9 @@ void test_near_stationary_synchronization() {
         0., 0., 0.};
     input.current_acceleration = {-2.370282711878416e-12, 0., 3.469446951953614e-18,
                                   0., 0., 0.};
-    require(otg.validate_input<false>(input, true, true), "near-stationary input invalid");
+    // Older Ruckig exposes a non-template member; newer versions provide a
+    // defaulted template. The ordinary call supports both for this valid input.
+    require(otg.validate_input(input, true, true), "near-stationary input invalid");
 
     ruckig::Trajectory<6> continuous;
     const auto baseline = otg.calculate(input, continuous);
