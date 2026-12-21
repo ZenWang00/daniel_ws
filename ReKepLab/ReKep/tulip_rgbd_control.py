@@ -205,8 +205,11 @@ class RGBDTulipControl:
         return self.pose[:3] + Rotation.from_quat(self.pose[3:]).apply(self._tip_in_tcp)
 
     def _mark(self, key, pkt, **values):
-        self.checkpoints.setdefault(key, dict(frame_index=int(pkt["frame_index"]),
-                                             frame_time_s=float(pkt["frame_time_s"]),
+        # Servo-only guidance has no new camera frame. Preserve the actual last
+        # optical reference (or its absence) when recording an estimated phase.
+        index, stamp = pkt["frame_index"], pkt["frame_time_s"]
+        self.checkpoints.setdefault(key, dict(frame_index=int(index) if index is not None else None,
+                                             frame_time_s=float(stamp) if stamp is not None else None,
                                              control_time_s=float(pkt["control_time_s"]), **values))
 
     def _hold(self, reason, dt, terminal=False):
@@ -332,8 +335,14 @@ class RGBDTulipControl:
         # A first glimpse of a cut end often covers just a few pixels. Refine
         # the hand-to-tip transform only on fresh direct measurements, with
         # the same travel budget as the operator's stick.
-        self._tip_in_tcp += _limited(.25*(local-self._tip_in_tcp), .45*distance)
-        axis = wrist.inv().apply(np.asarray(flower["top"]["xyz"])-tip)
+        if pkt.get("attached_guidance"):
+            # The adapter paired the image with the historical wrist. Reusing
+            # the servo wrist for the same optical correction would move it twice.
+            ends = np.asarray(pkt["tube_ends_in_wrist"])
+            axis = ends[1]-ends[0]
+        else:
+            self._tip_in_tcp += _limited(.25*(local-self._tip_in_tcp), .45*distance)
+            axis = wrist.inv().apply(np.asarray(flower["top"]["xyz"])-tip)
         axis /= np.linalg.norm(axis)
         nominal = self._upright.apply(axis)
         cross = np.cross(nominal, [0.,0.,1.])
@@ -367,6 +376,8 @@ class RGBDTulipControl:
         if np.linalg.norm(axis) < 1e-8:
             raise Unobserved("held stem axis unresolved")
         now = float(pkt["frame_time_s"])
+        if pkt.get("attached_guidance") and self._window and now-self._window[-1][0] > MAX_FRAME_AGE:
+            self._window.clear()
         self._window.append((now, (top+tip)/2., axis/np.linalg.norm(axis)))
         while len(self._window) > 1 and now-self._window[1][0] >= 1. - 1e-8:
             self._window.pop(0)
@@ -384,7 +395,7 @@ class RGBDTulipControl:
             sl = _sigma_z(flower, "lowest", sl)
             if flower["tip"]["source"] == "rgbd":
                 self._seen_tip = True
-            if not self._seen_tip:
+            if not self._seen_tip and not pkt.get("attached_guidance"):
                 raise Unobserved("tip has never been observed outside the fixture")
         except Unobserved:
             if self.phase == "insert" and self._entered and np.any(stick):
@@ -449,9 +460,19 @@ class RGBDTulipControl:
                 if strength:
                     old_r = np.linalg.norm(self.u-mouths[idx,:2])
                     r = np.linalg.norm(u-mouths[idx,:2])
-                    if gap >= CLEARANCE and direct:
-                        self._mark(f"vase{idx+1}_clear", pkt, clearance_lower_m=float(gap),
-                                   tip_source="rgbd", lowest_source="rgbd")
+                    attached = pkt.get("attached_guidance", False)
+                    seen = direct and (not attached or pkt["vases"][self.vase_ids[idx]]["rim"]["source"] == "rgbd")
+                    # With an occluded tip or cup, require outward intent and
+                    # estimated clearance above every retained rim before switching.
+                    estimated_gap = low[2] - max(mouths[:, 2]) - 2*(sl+max(r[1] for r in rims))
+                    estimated_clear = attached and r >= old_r and estimated_gap >= CLEARANCE
+                    if (gap >= CLEARANCE and seen) or estimated_clear:
+                        if seen:
+                            self._mark(f"vase{idx+1}_clear", pkt, clearance_lower_m=float(gap),
+                                       tip_source="rgbd", lowest_source=flower["lowest"]["source"])
+                        else:
+                            self._mark(f"manual_vase{idx+1}_clear", pkt, estimated_clearance_m=float(estimated_gap),
+                                       tip_source=flower["tip"]["source"], rim_source=pkt["vases"][self.vase_ids[idx]]["rim"]["source"])
                         self._entered = False
                         self.active, self.confidence = self._choice(u, direction, mouths)
                         self.phase = "transit"
@@ -487,7 +508,7 @@ class RGBDTulipControl:
             if kind in ("final", "pickup_hold"):
                 self.result = self.status = ("TARGET_REACHED" if kind == "final" and
                     pkt.get("semantic_role_verified") is False else "PASS")
-        elif kind is None:
+        elif kind is None and (np.any(stick) or not pkt.get("intervening_servo_tick")):
             self._window.clear()
 
     def _vase_step(self, pkt, tcp, tip, st, low, sl, mouths, rims, u, direction, strength, distance):
@@ -527,6 +548,10 @@ class RGBDTulipControl:
             pass
         if not distance:
             self._floor_progress = None
+            if pkt.get("attached_guidance") and self.vase_ids[idx] not in pkt["relative_depth"]:
+                # A wrist prediction or cached rim can guide the operator, but
+                # cannot supply a new sample to a half-depth or final dwell.
+                return None
             if not aligned:
                 return None
             estimate = _rim_relative(pkt,self.held_color,idx,self.vase_ids,self.check_grasp)
@@ -596,7 +621,7 @@ class RGBDTulipControl:
                 # The virtual cursor is at the mouth and the nominal tip is
                 # already near its terminal height. Detect a stalled actual
                 # approach without relying on equality of command and target.
-                now = float(pkt["frame_time_s"])
+                now = float(pkt["control_time_s"] if pkt.get("attached_guidance") else pkt["frame_time_s"])
                 error = abs(tip[2]-bottom-FLOOR_GAP)
                 state = self._floor_progress
                 if state is None or state[0] != idx or error < state[2]-.0005:
@@ -608,7 +633,11 @@ class RGBDTulipControl:
         if not aligned:
             target_z = max(target_z, mouth[2]+.027)
             if distance and center_error <= .012 and self.tip_command[2] <= target_z+.0005 and fraction > .7:
-                raise Unobserved("瓶口水平对中余量不足，暂停下插")
+                if not pkt.get("attached_guidance"):
+                    raise Unobserved("瓶口水平对中余量不足，暂停下插")
+                # The wrist may already be at the descent limit while still
+                # needing lateral steering to reach the alignment tolerance.
+                self._depth_hold_reason = "瓶口水平对中余量不足，暂停下插"
         target_xy = mouth[:2] + beta(r)*(u-mouth[:2])
         self._refine_grasp(pkt, tcp, tip, distance)
         cur = self.tip_command
@@ -618,7 +647,7 @@ class RGBDTulipControl:
         feedback = _limited(.35*(cur-tip), .40*distance)
         desired[:2] += _limited(target_xy+feedback[:2]-cur[:2], 1.8*distance)
         corrected_z = target_z+feedback[2]
-        if self.require_observed_floor and floor is None:
+        if (self.require_observed_floor and floor is None) or (pkt.get("attached_guidance") and not aligned):
             corrected_z = max(corrected_z, mouth[2]+.027)
         desired[2] += np.clip(corrected_z-cur[2], -distance, distance)
         rot = Rotation.from_quat(self.pose[3:])
@@ -836,6 +865,42 @@ class RGBDTulipControl:
             self._manual_anchor = ref
             return False
         return True
+
+    def invalidate_target_evidence(self):
+        self._window.clear()
+        self._floor_progress = None
+
+    def step_attached(self, packet, tcp, stick, dt):
+        """Run functional-keypoint guidance on measured servo ticks after a real grasp."""
+        if self.start_from_support or self.check_grasp or not packet.get("attached_guidance"):
+            raise ValueError("Attached guidance requires the real functional-keypoint adapter")
+        flower = packet["flowers"][self.held_color]
+        self.guidance_source = "visual" if flower["tip"]["source"] == "rgbd" else "manual_fk"
+        if self.result is not None:
+            return
+        stick = _limited(np.clip(stick, -1., 1.), 1.)
+        wrist = Rotation.from_quat(tcp[3:])
+        if self._wait_for_wrist(tcp, wrist, stick, dt):
+            return
+        previous = self.pose.copy()
+        self._depth_hold_reason = None
+        ends = np.asarray(packet["tube_ends_in_wrist"])
+        try:
+            if self.u is None:
+                tip, top = tcp[:3] + wrist.apply(ends)
+                self._initialize(tip, top, tcp)
+            self._tip_in_tcp = ends[0].copy()
+            top, _ = _point(flower, "top")
+            self._operate(packet, tcp, stick, dt, flower, top)
+        except (ValueError, KeyError) as exc:
+            self._hold(str(exc), dt)
+            return
+        self._limit_command(previous, tcp, wrist)
+        self._unknown_time = 0.
+        self.hold_reason = self._depth_hold_reason
+        if self.result is None:
+            self.status = ("DEPTH_LIMITED" if self._depth_hold_reason else
+                           "MANUAL_GUIDANCE" if self.guidance_source == "manual_fk" else "TRACKING")
 
     def _reset_reanchor(self):
         self._reanchor_count = 0

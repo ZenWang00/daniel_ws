@@ -69,6 +69,8 @@ def usable_observation(sample):
 
 
 class Experiment:
+    cups_fixed_per_attempt = True
+
     def __init__(self, args):
         self.task = TASK
         self.started_at = time.monotonic()
@@ -237,7 +239,7 @@ class Experiment:
                     stick_speed_m_s=self.stick_speed,
                     capture_speed_m_s=CAPTURE_SPEED,
                     controller_health=controller_health,
-                    camera=self.camera.manifest, cups_fixed_per_attempt=True,
+                    camera=self.camera.manifest, cups_fixed_per_attempt=self.cups_fixed_per_attempt,
                     initial_frame=frame_payload(frame), camera_startup=frame['startup_stability'],
                     bounds_min=self.bounds_min.tolist(), bounds_max=self.bounds_max.tolist(),
                     keypoint_min_z_m=self.keypoint_min_z,

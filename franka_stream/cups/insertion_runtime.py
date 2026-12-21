@@ -10,17 +10,14 @@ from scipy.spatial.transform import Rotation
 from .run import Experiment, observation
 from .input import InputGate
 from .ipc import atomic_json
-from .insertion import build_scene, InsertionControl
+from .insertion import build_scene, InsertionControl, locate_rim
 from .insertion_semantic import TASK, select_insertion_roles
 
 
-def pose_distance(a, b):
-    return (np.linalg.norm(np.asarray(a)[:3]-np.asarray(b)[:3]),
-            (Rotation.from_quat(a[3:])*Rotation.from_quat(b[3:]).inv()).magnitude())
-
-
 class InsertionExperiment(Experiment):
-    """Only the handoff changes; grasp and insertion equations stay in their owners."""
+    """Connect the grasp and insertion controls using identified RGB-D landmarks."""
+    cups_fixed_per_attempt = False
+
     def __init__(self, args):
         super().__init__(args)
         self.task = getattr(args, 'task', None) or TASK
@@ -33,11 +30,12 @@ class InsertionExperiment(Experiment):
         self.tracking_ids = []
         self.stage = 'grasp'
         self.insertion_requested_at = None
-        self.insertion_hold = None
         self.insertion_message = ''
         self.pose_history = deque(maxlen=500)
-        self.last_geometry_frame = None
-        self.last_geometry_stamp = None
+        self.pregrasp_points = None
+        self.tube_end_ids = []
+        self.tube_reference = None
+        self.cup_references = {}
         self.last_target_frame = None
         self.handoff_count = 0
         self.last_insertion_evidence_key = None
@@ -78,11 +76,14 @@ class InsertionExperiment(Experiment):
         return self.roles['ids'], self.roles['mask_ids']
 
     def bind_observation(self, frame, response):
-        self.full_sample = observation(frame, response, self.tracking_ids)
+        sample = observation(frame, response, self.tracking_ids)
         raw = np.asarray(response['arrays']['raw_points'])
-        if raw.shape != self.full_sample['points'].shape:
+        if raw.shape != sample['points'].shape:
             raise ValueError('Insertion raw keypoints do not match tracked identities')
-        self.full_sample['raw_points'] = raw.copy()
+        sample['raw_points'] = raw.copy()
+        self.full_sample = sample
+        if self.pregrasp_points is not None and self.stage == 'grasp':
+            self._remember_pregrasp_points(sample)
         indexes = [self.tracking_ids.index(key) for key in self.ids]
         # Only the tube goes to GraspNet. Its context cloud still includes neighbours.
         return dict(frame=frame, points=self.full_sample['points'][indexes],
@@ -92,6 +93,55 @@ class InsertionExperiment(Experiment):
         super().check(frame)
         self.announce('Insertion --check validates devices/models only; semantic roles, '
                       'grasp-to-insertion handoff and physical insertion are not tested.')
+
+    def _remember_pregrasp_points(self, sample):
+        frame = sample['frame']
+        reference = dict(frame_id=frame['frame_id'], captured_at=frame['captured_at'], source='rgbd')
+        raw = sample['raw_points']
+        end_rows = [self.tracking_ids.index(key) for key in self.tube_end_ids]
+        last = self.tube_reference
+        if ((last is None or frame['captured_at'] > last.get('estimated_at', last['captured_at']))
+                and np.isfinite(raw[end_rows]).all()
+                and np.linalg.norm(raw[end_rows[1]] - raw[end_rows[0]]) > 1e-9):
+            tube_rows = [self.tracking_ids.index(key) for role, key in self.roles['tube'].items()
+                         if role.endswith('_keypoint_id') and key is not None]
+            self.pregrasp_points[tube_rows] = raw[tube_rows]
+            self.tube_reference = reference.copy()
+        for cup in self.roles['cups']:
+            name = cup['object_name']
+            last = self.cup_references.get(name)
+            if last is not None and frame['captured_at'] <= last['captured_at']:
+                continue
+            mouth_rows = [self.tracking_ids.index(key) for key in cup['mouth_keypoint_ids']]
+            floor_rows = [self.tracking_ids.index(key) for key in cup['floor_keypoint_ids']]
+            current = raw[mouth_rows]
+            layout = self.pregrasp_points[mouth_rows] if last is not None else None
+            if layout is not None and not np.isfinite(layout).all():
+                layout = None
+            located = locate_rim(cup['mouth_keypoint_ids'], current, layout, last, reference,
+                                 self.geometry.get('keypoint_sigma_m', .002))
+            if located is None:
+                continue
+            mouth, mouth_reference, visible = located
+            cache = self.geometry['observed_floor_cache']
+            if visible.all() and np.isfinite(raw[floor_rows]).all():
+                cache[name] = dict(xyz=raw[floor_rows].mean(axis=0).tolist(), rim=mouth.tolist(),
+                                   rim_layout=current.tolist(), rim_keypoint_ids=list(cup['mouth_keypoint_ids']),
+                                   frame=frame['frame_id'],
+                                   captured_at=frame['captured_at'], source_keypoint_ids=cup['floor_keypoint_ids'],
+                                   semantic_role_verified=False)
+            elif name in cache:
+                prior = cache[name]
+                floor_layout = prior.get('rim_layout')
+                moved = (floor_layout is not None and np.any(np.linalg.norm(
+                    current[visible] - np.asarray(floor_layout)[visible], axis=1) > .005))
+                if moved or np.linalg.norm(mouth - prior['rim']) > .005:
+                    del cache[name]
+                    floor_only_rows = sorted(set(floor_rows) - set(mouth_rows))
+                    self.pregrasp_points[floor_only_rows] = np.nan
+            if visible.all():
+                self.pregrasp_points[mouth_rows] = current
+            self.cup_references[name] = dict(mouth_reference, center=mouth.tolist())
 
     def plan_initial_grasps(self):
         if 'insert' not in self.plan_stages:
@@ -103,18 +153,14 @@ class InsertionExperiment(Experiment):
         scene = build_scene(self.roles, self.tracking_ids, self.full_sample['raw_points'],
                             self.robot.snapshot()['pose'],
                             self.full_sample['frame']['arrays']['T_base_camera'][:3, 0], self.geometry)
-        # Cache the same selected keypoint estimates across grasping; coordinate
-        # provenance does not establish that the assigned role is correct.
-        self.geometry['observed_floor_cache'] = {
-            cup['object_name']: dict(xyz=scene['bases'][index],
-                                    rim=scene['mouths'][index],
-                                    frame=self.full_sample['frame']['frame_id'],
-                                    captured_at=self.full_sample['frame']['captured_at'],
-                                    source_keypoint_ids=cup['floor_keypoint_ids'],
-                                    semantic_role_verified=False)
-            for index, cup in enumerate(self.roles['cups'])
-            if np.isfinite(np.asarray(scene['bases'][index], dtype=float)).all()
-        }
+        # Keep world coordinates, not the object-to-wrist transform measured while
+        # the wrist is still in its approach pose.
+        self.tube_reference = None
+        self.cup_references = {}
+        self.tube_end_ids = [scene['tube_landmark_bindings'][end]['keypoint_id'] for end in ('tip', 'top')]
+        self.pregrasp_points = self.full_sample['raw_points'].copy()
+        self.geometry['observed_floor_cache'] = {}
+        self._remember_pregrasp_points(self.full_sample)
         atomic_json(self.directory/'initial-insertion-geometry.json', dict(
             frame_id=self.full_sample['frame']['frame_id'], geometry=self.geometry,
             landmark_bindings=scene.get('landmark_bindings'),
@@ -130,6 +176,8 @@ class InsertionExperiment(Experiment):
             self.controller.core.cancel_capture()
         accepted = super().request_replan(snapshot, feedback)
         if accepted:
+            if self.insertion is not None and previous_stage == 'carry':
+                self._remember_held_geometry(snapshot)
             self.stage = 'grasp'
             self.insertion = None
             self.insertion_requested_at = None
@@ -158,75 +206,84 @@ class InsertionExperiment(Experiment):
             raise RuntimeError('B cannot replace an unconfirmed gripper action')
         return self._accept_b_replan(snapshot, feedback)
 
-    def _request_insertion(self, snapshot):
+    def _remember_held_geometry(self, snapshot):
+        # B holds the wrist and sends no open command. Until the next observation,
+        # the carried tube is at its last estimated attachment, not the pickup site.
+        control = self.insertion
+        ends = control.held_endpoints(snapshot['pose'])
+        for role, key in self.roles['tube'].items():
+            if role.endswith('_keypoint_id') and key is not None:
+                self.pregrasp_points[self.tracking_ids.index(key)] = np.nan
+        for key, xyz in zip(self.tube_end_ids, ends):
+            self.pregrasp_points[self.tracking_ids.index(key)] = xyz
+        self.tube_reference = dict(max(control.end_references, key=lambda item: item['frame_id']),
+                                   source='held_fk_at_replan', estimated_at=self.replan_requested_at,
+                                   ends_in_ee_m=Rotation.from_quat(snapshot['pose'][3:]).inv().apply(
+                                       ends - snapshot['pose'][:3]).tolist(),
+                                   endpoint_references=[dict(item) for item in control.end_references])
+        for i, cup in enumerate(self.roles['cups']):
+            name = cup['object_name']
+            layout = control.mouth_layouts[i]
+            if layout is not None:
+                rows = [self.tracking_ids.index(key) for key in cup['mouth_keypoint_ids']]
+                self.pregrasp_points[rows] = layout
+            self.cup_references[name] = dict(control.mouth_references[i], center=control.mouths[i].tolist())
+            floor = control.static_floors.get(name)
+            if floor is None:
+                self.geometry['observed_floor_cache'].pop(name, None)
+                for key in set(cup['floor_keypoint_ids']) - set(cup['mouth_keypoint_ids']):
+                    self.pregrasp_points[self.tracking_ids.index(key)] = np.nan
+            else:
+                self.geometry['observed_floor_cache'][name] = dict(
+                    xyz=np.asarray(floor['xyz']).tolist(), rim=np.asarray(floor['rim']).tolist(),
+                    frame=floor['frame'], captured_at=floor['captured_at'],
+                    source_keypoint_ids=cup['floor_keypoint_ids'], semantic_role_verified=False)
+                if floor.get('rim_layout') is not None:
+                    self.geometry['observed_floor_cache'][name]['rim_layout'] = floor['rim_layout'].tolist()
+                    self.geometry['observed_floor_cache'][name]['rim_keypoint_ids'] = list(cup['mouth_keypoint_ids'])
+
+    def _start_insertion(self, snapshot, stamp):
         self.insertion_requested_at = time.monotonic()
-        self.insertion_hold = np.asarray(snapshot['pose']).copy()
-        self.stage = self.controller.phase = 'insertion_prepare'
-        self.insertion = None
-        self.last_geometry_frame = None
-        self.last_geometry_stamp = None
-        self.pad.gate = InputGate()
-        self.insertion_message = 'Holding for fresh functional keypoints; no extra A required'
-        self.announce(self.insertion_message, event='insertion_handoff_started',
+        self.announce('Gripper action finished; binding the held tube to the measured wrist.',
+                      event='insertion_handoff_started',
                       grasp_verification='operator_judges_no_automatic_empty_check',
                       robot_gripper_command_sent=False)
-
-    def _prepare_insertion(self, snapshot):
-        if self.stage != 'insertion_prepare':
-            return
-        sample = self.full_sample
-        if sample is None:
-            return
-        frame = sample['frame']
-        if (frame['captured_at'] <= self.insertion_requested_at
-                or (self.last_geometry_frame is not None and frame['frame_id'] <= self.last_geometry_frame)
-                or (self.last_geometry_stamp is not None and frame['captured_at'] <= self.last_geometry_stamp)):
-            return
-        try:
-            if not 0. <= time.monotonic()-frame['captured_at'] <= .25:
-                raise ValueError('Waiting for a current RGB-D observation')
-            self.last_geometry_frame = frame['frame_id']
-            self.last_geometry_stamp = frame['captured_at']
-            if not self.pose_history:
-                raise ValueError('Waiting for a measured EE pose paired with RGB-D')
-            paired = min(self.pose_history, key=lambda item: abs(item[0]-frame['captured_at']))
-            if abs(paired[0]-frame['captured_at']) > .05:
-                raise ValueError('Waiting for camera/EE measurements within 50 ms')
-            distance, angle = pose_distance(paired[1], snapshot['pose'])
-            if distance > .003 or angle > .02:
-                raise ValueError('Keep the held tube stationary during handoff')
-            scene = build_scene(self.roles, self.tracking_ids, sample['raw_points'], paired[1],
-                                frame['arrays']['T_base_camera'][:3, 0], self.geometry)
-        except (ValueError, KeyError) as exc:
-            message = str(exc)
-            if message != self.insertion_message:
-                self.announce('Insertion waiting: ' + message, event='insertion_geometry_unavailable',
-                              frame_id=frame['frame_id'], reason=message)
-            self.insertion_message = message
-            return
-        # Current pose stays within the stationary tolerance of the paired capture;
-        # start the controller at its paired pose, not an arbitrary pre-grasp target.
+        # The world-frame tube estimate is carried up to closure under the
+        # stationary-object assumption; build_scene derives local ends at closure.
+        points = self.pregrasp_points.copy()
+        if self.tube_reference['source'] == 'held_fk_at_replan':
+            wrist = np.asarray(snapshot['pose'])
+            ends = wrist[:3] + Rotation.from_quat(wrist[3:]).apply(self.tube_reference['ends_in_ee_m'])
+            for key, xyz in zip(self.tube_end_ids, ends):
+                points[self.tracking_ids.index(key)] = xyz
+        scene = build_scene(self.roles, self.tracking_ids, points,
+                            snapshot['pose'], self.full_sample['frame']['arrays']['T_base_camera'][:3, 0],
+                            self.geometry, handoff_cup_references=self.cup_references)
+        newest = max([self.tube_reference, *self.cup_references.values()],
+                     key=lambda item: item['frame_id'])
         self.handoff_count += 1
-        scene.update(frame_id=frame['frame_id'], captured_at=frame['captured_at'],
-                     paired_robot_received_at=paired[0], confirmed_at=self.insertion_requested_at,
+        source = ('held_fk_with_measured_closure_pose' if self.tube_reference['source'] == 'held_fk_at_replan'
+                  else 'pregrasp_rgbd_with_measured_closure_pose')
+        scene.update(frame_id=newest['frame_id'], captured_at=newest['captured_at'],
+                     paired_robot_received_at=stamp, confirmed_at=self.insertion_requested_at,
                      insertion_speed_m_s=self.insertion_speed,
+                     tube_reference=self.tube_reference, cup_references=self.cup_references.copy(),
+                     handoff_anchor_source=source,
                      handoff_trigger='gripper_action_finished_no_grasp_classification',
                      physical_grasp_validated=False)
         self.insertion = InsertionControl(scene, self.bounds_min, self.bounds_max, self.insertion_speed)
         atomic_json(self.directory/f'insertion-handoff-{self.handoff_count}.json', scene)
-        self.log('insertion_geometry_ready', frame_id=frame['frame_id'],
-                 paired_robot_received_at=paired[0], handoff=self.handoff_count,
-                 cup_count=len(scene['cups']), robot_gripper_command_sent=False)
-        self._activate_insertion()
-
-    def _activate_insertion(self):
+        self.log('insertion_geometry_ready', frame_id=scene['frame_id'],
+                 closure_robot_received_at=stamp, handoff=self.handoff_count,
+                 cup_count=len(scene['cups']), source=scene['handoff_anchor_source'],
+                 robot_gripper_command_sent=False)
         self.stage = 'carry'
         self.controller.phase = self.insertion.core.phase
-        self.last_target_frame = None
+        self.last_target_frame = self.full_sample['frame']['frame_id']
         self.last_insertion_evidence_key = None
         self.pad.gate = InputGate()
-        self.announce('Carry ready: center stick, then steer using original RGBDTulipControl; '
-                      'B recomputes grasps; gripper remains closed.', event='insertion_started',
+        self.insertion_message = 'Carry ready: center stick, then steer; B recomputes grasps; gripper remains closed.'
+        self.announce(self.insertion_message, event='insertion_started',
                       handoff=self.handoff_count, robot_gripper_command_sent=False)
 
     def compute_target(self, state, snapshot, feedback, period):
@@ -247,43 +304,49 @@ class InsertionExperiment(Experiment):
         if self.stage == 'grasp':
             result = super().compute_target(state, snapshot, feedback, period)
             if result['phase'] == 'grasp_complete' and self.args.live and 'insert' in self.plan_stages:
-                self._request_insertion(snapshot)
-                result.update(phase='insertion_prepare', pose=self.insertion_hold.copy(), gripper=None)
+                self._start_insertion(snapshot, stamp)
+                result.update(phase=self.controller.phase, pose=np.asarray(snapshot['pose']).copy(), gripper=None)
             return result
-        just_activated = False
-        if self.stage == 'insertion_prepare':
-            self._prepare_insertion(snapshot)
-            just_activated = self.stage == 'carry'
-        if self.stage == 'carry':
-            kwargs = {}
-            sample = self.full_sample
-            if sample['frame']['frame_id'] != self.last_target_frame:
-                captured = sample['frame']['captured_at']
-                paired = min(self.pose_history, key=lambda item: abs(item[0]-captured))
-                kwargs = dict(ids=self.tracking_ids, points=sample['raw_points'], paired_pose=paired[1],
-                              frame_metadata=dict(sample['frame'], masks=sample['masks'],
-                                  control_time_s=time.monotonic(), paired_robot_received_at=paired[0]))
-                self.last_target_frame = sample['frame']['frame_id']
-            stick = state['stick'] if state['enabled'] and not just_activated else [0., 0.]
-            result = self.insertion.step(stick, period, snapshot['pose'], **kwargs)
-            core = self.insertion.core
-            evidence_key = (result['phase'], result.get('controller_status'),
-                            result.get('controller_result'), result.get('guidance_source'),
-                            getattr(core, 'hold_reason', None))
-            if evidence_key != self.last_insertion_evidence_key:
-                self.log('insertion_control_state', phase=result['phase'],
-                         status=result.get('controller_status'), result=result.get('controller_result'),
-                         guidance_source=result.get('guidance_source'),
-                         reason=getattr(core, 'hold_reason', None),
-                         frame_id=sample['frame']['frame_id'],
-                         confidence=result.get('confidence'), selected=result.get('selected'),
-                         physical_grasp_validated=False, physical_insertion_validated=False)
-                self.last_insertion_evidence_key = evidence_key
-            self.controller.phase = result['phase']
-            self.insertion_message = result.get('warning') or 'Steer to cup; release stick to hold; B recomputes grasps'
-            return dict(result, error=None, event=None, capture_state=None, locked=None)
-        return dict(pose=self.insertion_hold.copy(), phase=self.stage, gripper=None, selected=None,
-                    confidence=None, locked=None, capture_state=None, error=None, event=None)
+        kwargs = {}
+        sample = self.full_sample
+        now = time.monotonic()
+        if ((self.last_target_frame is None or sample['frame']['frame_id'] > self.last_target_frame)
+                and sample['frame']['captured_at'] > self.insertion_requested_at):
+            captured = sample['frame']['captured_at']
+            paired = min(self.pose_history, key=lambda item: abs(item[0]-captured))
+            kwargs = dict(ids=self.tracking_ids, points=sample['raw_points'], paired_pose=paired[1],
+                          frame_metadata=dict(sample['frame'], masks=sample['masks'],
+                              control_time_s=now, paired_robot_received_at=paired[0]))
+            self.last_target_frame = sample['frame']['frame_id']
+        stick = state['stick'] if state['enabled'] else [0., 0.]
+        result = self.insertion.step(stick, period, snapshot['pose'], now=now, **kwargs)
+        if result.get('frame_consumed'):
+            packet = result['observation']
+            flower = packet['flowers']['tube_01']
+            self.log('insertion_observation', frame_id=packet['frame_index'],
+                     tracking_age_s=now-packet['frame_time_s'], fresh=packet['frame_valid'],
+                     paired_robot_received_at=packet['paired_robot_received_at'],
+                     tube={end: dict(source=flower[end]['source'], reference=flower[end]['reference'])
+                           for end in ('tip', 'top')},
+                     cups={name: dict(mouth=vase['rim']['source'], mouth_reference=vase['rim']['reference'],
+                                      floor=vase['floor']['source'], floor_frame=vase['floor'].get('observed_frame'))
+                           for name, vase in packet['vases'].items()})
+        core = self.insertion.core
+        evidence_key = (result['phase'], result.get('controller_status'),
+                        result.get('controller_result'), result.get('guidance_source'),
+                        getattr(core, 'hold_reason', None))
+        if evidence_key != self.last_insertion_evidence_key:
+            self.log('insertion_control_state', phase=result['phase'],
+                     status=result.get('controller_status'), result=result.get('controller_result'),
+                     guidance_source=result.get('guidance_source'),
+                     reason=getattr(core, 'hold_reason', None),
+                     frame_id=sample['frame']['frame_id'],
+                     confidence=result.get('confidence'), selected=result.get('selected'),
+                     physical_grasp_validated=False, physical_insertion_validated=False)
+            self.last_insertion_evidence_key = evidence_key
+        self.controller.phase = result['phase']
+        self.insertion_message = result.get('warning') or 'Steer to cup; release stick to hold; B recomputes grasps'
+        return dict(result, error=None, event=None, capture_state=None, locked=None)
 
     def display_state(self, state=None):
         value = super().display_state(state)

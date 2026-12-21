@@ -104,47 +104,123 @@ def test_core_attachment_uses_camera_paired_wrist_not_later_servo_sample():
     np.testing.assert_allclose(c.core._tip_in_tcp, expected)
 
 
-def test_repeated_missing_and_out_of_order_frames_hold_without_advancing_core():
+def test_repeated_missing_and_out_of_order_frames_do_not_overwrite_anchors_but_fk_continues():
     c, _, ids, points, pose = fixture()
-    result = step(c, ids, points, pose, 31, (1., 0.))
-    pose = result['pose']
-    before = c.pose.copy(), c.core.u.copy(), c.beliefs.copy(), c.core._last_frame
-    for meta in (metadata(31), metadata(30), None):
-        result = c.step([1., 0.], .02, pose, ids=ids, points=points,
-                        frame_metadata=meta, paired_pose=pose)
-        assert not result['frame_consumed']
-        np.testing.assert_array_equal(c.pose, before[0])
-        np.testing.assert_array_equal(c.core.u, before[1])
-        np.testing.assert_array_equal(c.beliefs, before[2])
-        assert c.core._last_frame == before[3]
+    pose = step(c, ids, points, pose, 31, (1., 0.))['pose']
+    bad = points + [.12, -.04, .09]
+    for tick, meta in enumerate((metadata(31), metadata(30), None)):
+        current = c.step([1., 0.], .02, pose, ids=ids, points=bad,
+                         frame_metadata=meta, now=11.+tick*.02, paired_pose=pose)
+        assert not current['frame_consumed']
+        assert current['guidance_source'] == 'manual_fk' and current['geometry_cached']
+        assert c.last_frame == 31
+        np.testing.assert_allclose(c.mouths[0], points[5:9].mean(axis=0))
+        assert 0. < np.linalg.norm(current['pose'][:3]-pose[:3]) < .01
+        pose = current['pose']
+    held = c.step([0., 0.], .02, pose, now=11.1)
+    np.testing.assert_array_equal(held['pose'], pose)
 
 
-@pytest.mark.parametrize('mutation', ['old', 'unpaired', 'no_time', 'wrong_ids'])
-def test_invalid_frame_evidence_holds_instead_of_inventing_freshness(mutation):
+@pytest.mark.parametrize('mutation', ['future', 'no_time', 'wrong_ids'])
+def test_invalid_optical_evidence_preserves_geometry_and_allows_operator_fk(mutation):
     c, _, ids, points, pose = fixture()
     frame = metadata(31)
-    if mutation == 'old': frame['control_time_s'] += .251
-    if mutation == 'unpaired': frame['paired_robot_received_at'] += .051
+    if mutation == 'future': frame['control_time_s'] -= .001
     if mutation == 'no_time': frame.pop('captured_at')
     if mutation == 'wrong_ids': ids = ids[::-1]
     result = c.step([1, 0], .02, pose, points=points, ids=ids,
                     frame_metadata=frame, paired_pose=pose)
     assert not result['frame_consumed'] and result['warning']
-    np.testing.assert_array_equal(result['pose'], pose)
-    assert c.last_packet is None
-
-
-def test_tube_occlusion_uses_original_explicit_manual_fk_not_fake_visual_points():
-    c, _, ids, points, pose = fixture()
-    step(c, ids, points, pose, 31)
-    hidden = points.copy(); hidden[:5] = np.nan
-    result = c.step([1., 0.], .02, pose, points=hidden, ids=ids,
-                    frame_metadata=metadata(32), paired_pose=pose)
     assert result['guidance_source'] == 'manual_fk'
-    assert result['geometry_cached'] and result['gripper'] is None
-    assert result['observation']['flowers']['tube_01']['tip']['source'] == 'unknown'
-    assert result['observation']['flowers']['tube_01']['top']['source'] == 'unknown'
-    assert not np.array_equal(result['pose'], pose)
+    assert not result['observation']['frame_valid']
+    assert c.last_frame == 30
+
+
+def test_delayed_optical_result_refines_tool_in_capture_wrist_coordinates():
+    c, _, ids, points, capture = fixture()
+    current = capture.copy()
+    current[:3] += [.008, .004, 0.]
+    current[3:] = Rotation.from_euler('z', .03).as_quat()
+    visible = points.copy()
+    visible[4] += [.004, .002, .001]
+    expected_local = Rotation.from_quat(capture[3:]).inv().apply(visible[4]-capture[:3])
+    result = c.step([0., 0.], .02, current, points=visible, ids=ids,
+                    frame_metadata=metadata(31), now=11.20, paired_pose=capture)
+    assert result['frame_consumed'] and result['guidance_source'] == 'manual_fk'
+    packet = result['observation']
+    assert not packet['frame_valid'] and not packet['relative_depth']
+    tip = packet['flowers']['tube_01']['tip']
+    assert tip['source'] == 'wrist_fk' and tip['reference']['frame_id'] == 31
+    np.testing.assert_allclose(tip['xyz'], current[:3]+Rotation.from_quat(current[3:]).apply(expected_local))
+    np.testing.assert_allclose(c.core._tip_in_tcp, expected_local)
+    assert not np.allclose(tip['xyz'], visible[4])
+    # A later image can correct a visible tip even if the top and cup are hidden.
+    visible[3] = np.nan
+    visible[5:] = np.nan
+    visible[4] += [.002, 0., 0.]
+    recovered = c.step([0., 0.], .02, current, points=visible, ids=ids,
+                       frame_metadata=metadata(32, 11.22), paired_pose=current)
+    tip = recovered['observation']['flowers']['tube_01']['tip']
+    assert tip['source'] == 'rgbd'
+    np.testing.assert_allclose(tip['xyz'], visible[4])
+    assert recovered['observation']['vases']['cup_01']['rim']['source'] == 'static_rgbd'
+
+
+def test_unpaired_frame_updates_only_stationary_cup_and_cannot_restore_invalid_floor():
+    c, _, ids, points, pose = fixture()
+    moved = points.copy()
+    moved[4, 0] += .1
+    moved[5:9, 0] += .03
+    moved[9] = np.nan
+    frame = metadata(31)
+    frame['paired_robot_received_at'] += .06
+    result = c.step([0, 0], .02, pose, points=moved, ids=ids, now=11.,
+                    frame_metadata=frame, paired_pose=pose)
+    assert result['frame_consumed']
+    packet = result['observation']
+    np.testing.assert_allclose(packet['flowers']['tube_01']['tip']['xyz'], points[4])
+    assert packet['flowers']['tube_01']['tip']['reference']['frame_id'] == 30
+    np.testing.assert_allclose(c.mouths[0], moved[5:9].mean(axis=0))
+    assert packet['vases']['cup_01']['floor']['source'] == 'unknown'
+    # Returning to the previous position cannot resurrect the invalidated floor.
+    moved[5:9] = points[5:9]
+    result = c.step([0, 0], .02, pose, points=moved, ids=ids,
+                    frame_metadata=metadata(32, 11.1), paired_pose=pose)
+    assert result['observation']['vases']['cup_01']['floor']['source'] == 'unknown'
+    result = c.step([0, 0], .02, pose, points=points, ids=ids,
+                    frame_metadata=metadata(33, 11.12), paired_pose=pose)
+    floor = result['observation']['vases']['cup_01']['floor']
+    assert floor['source'] == 'rgbd' and floor['observed_frame'] == 33
+
+
+def test_fk_alone_after_grasp_can_move_and_never_certifies_task_completion():
+    roles, ids, points, pose = observations(1)
+    # Place the real observed grasp directly over the prior floor at terminal gap.
+    offset = [.2, -.15, -.098]
+    points[:5] += offset
+    pose[:3] += offset
+    scene = build_scene(roles, ids, points, pose, [1., 0., 0.])
+    scene.update(frame_id=30, captured_at=10.)
+    c = InsertionControl(scene, [0., -.7, .02], [.85, .7, .9])
+    c.core.active = 0
+    for index in range(80):
+        result = c.step([0, 0], .02, pose, now=10.02+index*.02)
+        assert result['guidance_source'] == 'manual_fk' and result['controller_result'] is None
+        assert not result['observation']['relative_depth']
+        np.testing.assert_array_equal(result['pose'], pose)
+    assert 'final' not in c.core.checkpoints
+    # One direct sample, a long blind interval and another direct sample
+    # cannot stand in for a one-second sequence of independent observations.
+    for stamp, frame in [(11.62, 31), (12.8, 32)]:
+        result = c.step([0., 0.], .02, pose, ids=ids, points=points,
+                        frame_metadata=metadata(frame, stamp), paired_pose=pose)
+        assert result['controller_result'] is None
+    hidden = np.full_like(points, np.nan)
+    result = c.step([1., 0.], .02, pose, points=hidden, ids=ids,
+                    frame_metadata=metadata(33, 12.82), paired_pose=pose)
+    assert result['guidance_source'] == 'manual_fk' and result['gripper'] is None
+    assert result['observation']['flowers']['tube_01']['tip']['source'] == 'wrist_fk'
+    assert result['observation']['vases']['cup_01']['rim']['source'] == 'static_rgbd'
 
 
 def test_nullable_endpoint_roles_use_same_observed_axis_bindings_in_scene_and_packet():
@@ -350,3 +426,140 @@ def test_short_nonzero_axis_is_accepted_without_physical_length_gate():
     result = c.step([0, 0], .02, pose, ids=ids, points=points,
                     frame_metadata=metadata(31), paired_pose=pose)
     assert result['frame_consumed'] and c.core.u is not None
+
+
+def test_operator_reaches_first_cup_with_hidden_target_then_withdraws_axially_and_selects_second():
+    c, _, _, _, pose = fixture(2)
+    def drive(direction):
+        nonlocal pose
+        result = c.step(c.core.table_mapping.T @ direction, .02, pose)
+        pose = result['pose']
+        return result
+
+    c.step([0., 0.], .02, pose)
+    for _ in range(450):
+        delta = c.mouths[0, :2]-c.core.u
+        toward = delta/np.linalg.norm(delta) if np.linalg.norm(delta) > .003 else c.core._inward
+        drive(toward)
+        if c.core.active == 0 and c.core.tip_command[2] < .04:
+            break
+    assert c.core.phase == 'insert' and c.core.active == 0 and c.core.tip_command[2] < .04
+    reverse, entry = -c.core._inward.copy(), pose[:2].copy()
+    for _ in range(180):
+        drive(reverse)
+        np.testing.assert_allclose(pose[:2], entry)
+        if 'manual_vase1_clear' in c.core.checkpoints:
+            break
+    assert c.core.phase == 'transit' and 'manual_vase1_clear' in c.core.checkpoints
+    assert 'vase1_clear' not in c.core.checkpoints and c.core.result is None
+    for _ in range(300):
+        delta = c.mouths[1, :2]-c.core.u
+        toward = delta/np.linalg.norm(delta) if np.linalg.norm(delta) > .003 else c.core._inward
+        drive(toward)
+        if c.core.active == 1 and c.core.phase == 'insert':
+            break
+    assert c.core.active == 1 and c.core.phase == 'insert'
+    assert c.core.confidence[1] > c.core.confidence[0]
+
+
+def six_site_cup():
+    roles, _, points, pose = observations(1)
+    angles = np.deg2rad([0., 35., 92., 169., 230., 278.])
+    layout = np.column_stack((.5+.04*np.cos(angles), -.15+.035*np.sin(angles), np.full(6, .08)))
+    points = np.vstack([points[:5], layout, [.5, -.15, 0.]])
+    ids = list(range(len(points)))
+    roles['cups'][0].update(mouth_keypoint_ids=ids[5:11], floor_keypoint_ids=[11])
+    scene = build_scene(roles, ids, points, pose, [1., 0., 0.])
+    scene.update(frame_id=30, captured_at=10.)
+    return InsertionControl(scene, [0, -.7, .02], [.85, .7, .9]), ids, points, pose
+
+
+@pytest.mark.parametrize('visible', [[5, 7, 9], [5, 6, 8, 10], [5, 6, 7, 8, 10]])
+def test_partial_rim_rigid_fit_uses_corresponding_sites_and_never_certifies_depth(visible):
+    c, ids, points, pose = six_site_cup()
+    layout = points[5:11]
+    rotation = Rotation.from_euler('xyz', [22., -14., 37.], degrees=True)
+    expected = layout.mean(axis=0) + [.075, -.025, .015]
+    moved = rotation.apply(layout-layout.mean(axis=0)) + expected
+    partial = points.copy()
+    partial[5:] = np.nan
+    partial[visible] = moved[np.array(visible)-5]
+    result = c.step([0., 0.], .02, pose, ids=ids, points=partial,
+                    frame_metadata=metadata(31), paired_pose=pose)
+    packet = result['observation']
+    rim = packet['vases']['cup_01']['rim']
+    np.testing.assert_allclose(rim['xyz'], expected)
+    assert rim['source'] == 'rgbd_rigid_fit' and rim['reference']['visible_keypoint_ids'] == visible
+    assert rim['reference']['layout_frame_id'] == 30
+    assert not packet['relative_depth'] and packet['vases']['cup_01']['floor']['source'] == 'unknown'
+    np.testing.assert_array_equal(c.mouth_layouts[0], layout)
+    cached = c.step([0., 0.], .02, pose, now=10.7)['observation']['vases']['cup_01']['rim']
+    np.testing.assert_allclose(cached['xyz'], expected)
+    assert cached['source'] == 'static_rgbd' and cached['method'] == 'rigid_fit_visible_keypoints'
+    partial[5:11] = moved
+    partial[11] = expected - [0., 0., .08]
+    direct = c.step([0., 0.], .02, pose, ids=ids, points=partial,
+                    frame_metadata=metadata(32, 10.8), paired_pose=pose)['observation']
+    assert direct['vases']['cup_01']['rim']['source'] == 'rgbd'
+    assert direct['vases']['cup_01']['floor']['source'] == 'rgbd'
+    np.testing.assert_array_equal(c.mouth_layouts[0], moved)
+    assert direct['relative_depth']['cup_01']['geometry_pair_valid']
+
+
+@pytest.mark.parametrize('case', ['two', 'collinear', 'inconsistent'])
+def test_rejected_partial_rim_keeps_last_center(case):
+    c, ids, points, pose = six_site_cup()
+    center = c.mouths[0].copy()
+    partial = points.copy()
+    partial[5:] = np.nan
+    visible = [5, 7] if case == 'two' else [5, 7, 8, 9]
+    partial[visible] = points[visible] + [.04, -.02, .01]
+    if case == 'collinear':
+        partial[visible, 1:] = [-.1, .09]
+    if case == 'inconsistent':
+        partial[visible[-1]] += [.025, -.02, .04]
+    result = c.step([0., 0.], .02, pose, ids=ids, points=partial,
+                    frame_metadata=metadata(31), paired_pose=pose)
+    rim = result['observation']['vases']['cup_01']['rim']
+    assert rim['source'] == 'static_rgbd' and rim['reference']['frame_id'] == 30
+    np.testing.assert_array_equal(rim['xyz'], center)
+    assert not result['observation']['relative_depth']
+
+def test_imported_floor_stays_anchored_to_its_own_rim_layout_across_small_rotations():
+    scene, ids, points, hidden, pose = cached_floor_handoff()
+    cup = scene['cups'][0]
+    slots = cup['mouth_keypoint_ids']
+    layout = points[slots]
+    center = layout.mean(axis=0)
+    scene['geometry']['observed_floor_cache']['cup_01'].update(
+        rim_layout=layout.tolist(), rim_keypoint_ids=slots)
+    # Rotations about the same center move each 40 mm-radius rim point by
+    # ~3.2 mm each time, but ~6.4 mm from the original floor witness.
+    def turned(angle):
+        return center+Rotation.from_euler('x', angle).apply(layout-center)
+    scene['landmark_bindings'][0]['mouth_observed_points'] = turned(.08).tolist()
+    scene['cup_references'] = {'cup_01': dict(frame_id=30, captured_at=10., layout_frame_id=30)}
+    c = InsertionControl(scene, [0, -.7, .02], [.85, .7, .9])
+    np.testing.assert_allclose(c.static_floors['cup_01']['rim_layout'], layout)
+    hidden[slots] = turned(.16)
+    packet = c.step([0., 0.], .02, pose, ids=ids, points=hidden,
+                    frame_metadata=metadata(31), paired_pose=pose)['observation']
+    assert packet['vases']['cup_01']['floor']['source'] == 'unknown'
+    assert 'cup_01' not in c.static_floors
+
+
+@pytest.mark.parametrize('change', ['identity', 'shape', 'nonfinite'])
+def test_floor_cache_rejects_invalid_rim_layout(change):
+    scene, _, points, _, _ = cached_floor_handoff()
+    item = scene['geometry']['observed_floor_cache']['cup_01']
+    keys = scene['cups'][0]['mouth_keypoint_ids']
+    layout = points[keys].copy()
+    if change == 'shape':
+        layout = layout[:-1]
+    elif change == 'nonfinite':
+        layout[0, 1] = np.nan
+    else:
+        item['rim_keypoint_ids'] = keys[::-1]
+    item['rim_layout'] = layout.tolist()
+    with pytest.raises(ValueError, match='invalid same-ID rim layout'):
+        InsertionControl(scene, [0, -.7, .02], [.85, .7, .9])
