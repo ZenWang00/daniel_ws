@@ -9,9 +9,10 @@ import numpy as np
 
 
 CUP_CONTEXT_M = .15
-# GraspNet proposes grasps only from points this close to a target surface; its
-# collision filter still sees the whole context cloud.
-GENERATION_CONTEXT_M = .03
+# GraspNet runs once per range on the same frame: only the points this close to a
+# target surface, and None for the whole context cloud. How much table it needs to
+# recognise a thin object varies between scenes, so no single range is reliable.
+GENERATION_RANGES_M = (.03, .12, .15, None)
 WORKSPACE_CONTEXT_M = .10
 PREGRASP_DISTANCE_M = .07
 # About the approach axis: the same two-finger grasp with the jaws exchanged.
@@ -163,8 +164,8 @@ def build_cloud(arrays, masks, bounds_min, bounds_max):
                        context_bounds_per_cup=boxes, context_point_count=len(cloud))
 
 
-def near_target_points(cloud, arrays, masks):
-    """Mark the cloud points within GENERATION_CONTEXT_M of any target's surface."""
+def generation_masks(cloud, arrays, masks):
+    """Return one boolean row per generation range, marking the points it uses."""
     from scipy.spatial import cKDTree
     depth, k, _, masks = _inputs(arrays, masks)
     surface = np.zeros(len(cloud), dtype=bool)
@@ -172,8 +173,9 @@ def near_target_points(cloud, arrays, masks):
         surface |= on_visible_cup(cloud, k, depth, mask)
     if not surface.any():
         raise NoFeasibleGraspError("No unambiguous measured target surface in the point cloud")
-    distances, _ = cKDTree(cloud[surface]).query(cloud, distance_upper_bound=GENERATION_CONTEXT_M)
-    return np.isfinite(distances)
+    distances, _ = cKDTree(cloud[surface]).query(cloud)
+    return np.stack([np.ones(len(cloud), dtype=bool) if limit is None else distances <= limit
+                     for limit in GENERATION_RANGES_M])
 
 
 def select_grasps(rows, arrays, masks, ids, points, validator, object_names=None,

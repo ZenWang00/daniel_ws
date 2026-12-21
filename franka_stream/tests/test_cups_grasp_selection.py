@@ -6,7 +6,7 @@ import unittest
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cups.grasp_selection import (audit_visible_cups, build_cloud, near_target_points, select_grasps, on_visible_cup,
+from cups.grasp_selection import (audit_visible_cups, build_cloud, generation_masks, select_grasps, on_visible_cup,
                                   InvalidGraspError, NoFeasibleGraspError)
 from cups.grasp_worker import GraspWorker, sample_cloud, PARAMETERS
 
@@ -219,19 +219,26 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(report["cup_context_m"], .15)
         self.assertTrue(np.isfinite(cloud).all())
 
-    def test_generation_points_stay_within_three_centimetres_of_the_target(self):
+    def test_generation_ranges_grow_from_the_target_to_the_whole_cloud(self):
         arrays = observation()
         masks = np.zeros((1, 21, 61), bool)
         masks[0, 5:15, 30] = True
         cloud, _ = build_cloud(arrays, masks, [-1, -1, 0], [1, 1, 1])
-        near = near_target_points(cloud, arrays, masks)
+        ranges = generation_masks(cloud, arrays, masks)
+        self.assertEqual(ranges.shape, (4, len(cloud)))
+        self.assertEqual(ranges.dtype, bool)
+        self.assertTrue((ranges[:-1] <= ranges[1:]).all())  # Each range contains the previous one.
+        self.assertTrue(ranges[-1].all())
+        for row, limit in zip(ranges, (.03, .12, .15)):
+            self.assertLessEqual(np.abs(cloud[row, 0]).max(), limit+1e-4)
+        near = ranges[0]
         # A vertical 1-pixel strip at x=0; neighbouring pixels are 5 mm apart.
         self.assertTrue(near[on_visible_cup(cloud, arrays["intrinsic"], arrays["depth"], masks[0])].all())
         self.assertLessEqual(np.abs(cloud[near, 0]).max(), .0301)
         self.assertGreaterEqual(np.abs(cloud[near, 0]).max(), .0249)
         self.assertGreater(np.abs(cloud[~near, 0]).max(), .1)
         with self.assertRaises(NoFeasibleGraspError):
-            near_target_points(cloud, arrays, np.zeros_like(masks))
+            generation_masks(cloud, arrays, np.zeros_like(masks))
 
     def test_half_turn_exchanges_the_jaws_and_keeps_the_approach(self):
         def turned(*args):
@@ -268,7 +275,7 @@ class SelectionTests(unittest.TestCase):
 
     def test_detector_response_binds_rows_to_source_frame(self):
         worker = GraspWorker()
-        worker.detect = lambda cloud, near_target=None: np.array([row(0)])
+        worker.detect = lambda cloud, generation_masks=None: np.array([row(0)])
         metadata, arrays = worker("detect", dict(frame_id=12, captured_at=56.7),
                                   {"cloud": np.array([[0, 0, .5]])})
         self.assertEqual(metadata["frame_id"], 12)

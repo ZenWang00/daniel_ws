@@ -24,18 +24,18 @@ PARAMETERS = dict(num_points=20000, input_feature_dim=0, num_view=300,
                   checkpoint_sha256=CHECKPOINT_SHA256, source_commit=SOURCE_COMMIT)
 
 
-def sample_cloud(cloud, near_target=None):
+def sample_cloud(cloud, mask=None):
     """Sample the network input, from the marked points only when a mask is given."""
     cloud = np.asarray(cloud, dtype=np.float32)
     if (cloud.ndim != 2 or cloud.shape[1] != 3 or not len(cloud)
             or not np.isfinite(cloud).all() or np.any(cloud[:, 2] <= 0)):
         raise ValueError("GraspNet input must be finite nonempty Nx3 optical points with positive Z, in metres")
     source = cloud
-    if near_target is not None:
-        near_target = np.asarray(near_target)
-        if near_target.dtype != bool or near_target.shape != (len(cloud),) or not near_target.any():
-            raise ValueError("GraspNet needs one boolean per cloud point and at least one point near the target")
-        source = cloud[near_target]
+    if mask is not None:
+        mask = np.asarray(mask)
+        if mask.dtype != bool or mask.shape != (len(cloud),) or not mask.any():
+            raise ValueError("GraspNet needs one boolean per cloud point and at least one point in every range")
+        source = cloud[mask]
     count = PARAMETERS["num_points"]
     if len(source) >= count:
         indices = np.random.choice(len(source), count, replace=False)
@@ -81,6 +81,10 @@ class GraspWorker:
             decisions.append(dict(decoded_index=index, seed_index=int(arrays['decoded_seed_indices'][index]),
                                   disposition=reason))
         diagnostics['decoded_decisions'] = decisions
+        for run, summary in enumerate(diagnostics.get('generation_runs', [])):
+            own = arrays['decoded_run'] == run
+            summary.update(post_collision_rows=int((own & ~collision).sum()),
+                           final_rows=sum(index >= 0 and bool(own[index]) for index in indices))
         diagnostics['nms_mapping'] = dict(complete=mapped, equivalent_rows=ambiguous,
                                           note='Identical rows share geometry; first unused exact row is recorded.')
         diagnostics['counts'].update(final_rows=len(rows),
@@ -152,29 +156,47 @@ class GraspWorker:
         net.load_state_dict(state["model_state_dict"])
         self.net = net.eval()
 
-    def detect(self, cloud, diagnostics=None, near_target=None):
-        """Propose grasps near the target; reject collisions against the whole cloud."""
-        sampled, original = sample_cloud(cloud, near_target)
-        self._record_stage(diagnostics, 'sampling', sampled_cloud=sampled)
+    def detect(self, cloud, diagnostics=None, generation_masks=None):
+        """Run the network once per mask, pool the grasps, then filter them together.
+
+        Collisions are always checked against the whole cloud, and NMS removes the
+        near-duplicates that different masks propose for the same place.
+        """
+        masks = [None] if generation_masks is None else list(np.asarray(generation_masks))
+        if not masks:
+            raise ValueError("GraspNet needs at least one generation range")
+        samples = []
+        for mask in masks:
+            sampled, original = sample_cloud(cloud, mask)
+            samples.append(sampled)
+        self._record_stage(diagnostics, 'sampling', sampled_cloud=np.concatenate(samples))
         if diagnostics is not None:
             diagnostics['counts'].update(
-                input_points=len(original), sampled_points=len(sampled),
-                generation_points=len(original) if near_target is None else int(np.count_nonzero(near_target)))
+                input_points=len(original), sampled_points=sum(map(len, samples)), generation_runs=len(masks))
+            diagnostics['generation_runs'] = [dict(
+                points=len(original) if mask is None else int(np.count_nonzero(mask))) for mask in masks]
         self._load()
         with self.torch.inference_mode():
-            endpoints = self.net({"point_clouds": self.torch.from_numpy(sampled[None]).to("cuda")})
+            endpoints = [self.net({"point_clouds": self.torch.from_numpy(sampled[None]).to("cuda")})
+                         for sampled in samples]
             if diagnostics is not None:
-                seeds = endpoints['fp2_xyz'][0].float().detach().cpu().numpy()
-                scores = endpoints['objectness_score'][0].float()
-                predicted = scores.argmax(dim=0).detach().cpu().numpy()
+                seeds = [e['fp2_xyz'][0].float().detach().cpu().numpy() for e in endpoints]
+                scores = [e['objectness_score'][0].float().detach().cpu().numpy() for e in endpoints]
+                predicted = np.concatenate([score.argmax(axis=0) for score in scores])
                 kept = np.flatnonzero(predicted == 1)
-                self._record_stage(diagnostics, 'model_forward', network_seed_xyz=seeds,
-                                   objectness_scores=scores.detach().cpu().numpy(),
+                self._record_stage(diagnostics, 'model_forward', network_seed_xyz=np.concatenate(seeds),
+                                   network_seed_run=np.repeat(np.arange(len(seeds)), [len(s) for s in seeds]),
+                                   objectness_scores=np.concatenate(scores, axis=1),
                                    objectness_pred=predicted, decoded_seed_indices=kept)
-                diagnostics['counts'].update(network_seeds=len(seeds), objectness_retained=len(kept),
+                diagnostics['counts'].update(network_seeds=len(predicted), objectness_retained=len(kept),
                                              objectness_rejected=int((predicted != 1).sum()))
-            prediction = self.decode(endpoints)[0].detach().cpu().numpy()
-        self._record_stage(diagnostics, 'decode', decoded_rows=prediction)
+            predictions = [self.decode(e)[0].detach().cpu().numpy() for e in endpoints]
+            prediction = np.concatenate(predictions)
+        self._record_stage(diagnostics, 'decode', decoded_rows=prediction,
+                           decoded_run=np.repeat(np.arange(len(predictions)), [len(p) for p in predictions]))
+        if diagnostics is not None:
+            for run, decoded in zip(diagnostics['generation_runs'], predictions):
+                run['decoded_rows'] = len(decoded)
         if diagnostics is not None:
             diagnostics['counts']['decoded_rows'] = len(prediction)
             mapped = len(diagnostics['arrays']['decoded_seed_indices']) == len(prediction)
@@ -217,13 +239,13 @@ class GraspWorker:
     def __call__(self, op, payload, arrays):
         if op == "detect":
             summary = None
-            near_target = arrays.get('near_target')
+            generation_masks = arrays.get('generation_masks')
             if self.session is None:
-                rows = self.detect(arrays['cloud'], near_target=near_target)
+                rows = self.detect(arrays['cloud'], generation_masks=generation_masks)
             else:
                 directory, diagnostics = self._begin_diagnostics(payload, arrays)
                 try:
-                    rows = self.detect(arrays['cloud'], diagnostics, near_target)
+                    rows = self.detect(arrays['cloud'], diagnostics, generation_masks)
                     diagnostics['status'] = 'complete'
                 except Exception as error:
                     diagnostics.update(status='failed', error=f'{type(error).__name__}: {error}')

@@ -252,9 +252,11 @@ X、Y、Z 到 pre-grasp，再调整姿态、接近并闭合夹爪。A 在忙碌�
 终端打印合并前后数量；`events.jsonl` 记录阶段数量、最终选点编号及各阶段耗时。
 筛选只限制关键点候选，原始 RGB-D、标定、完整 mask 几何及 GraspNet 环境碰撞上下文保留。
 
-GraspNet 生成抓姿时只使用离目标可见表面 3 cm 以内的点（`grasp_selection.py` 的
-`GENERATION_CONTEXT_M`），使种子集中在目标上；碰撞检查仍使用目标四周 15 cm 的完整点云。
-`inference.json` 的 `counts.generation_points` 和 `input.npz` 的 `near_target` 记录实际使用的点。
+GraspNet 对同一帧运行四次，分别使用离目标可见表面 3、12、15 cm 以内的点和目标四周 15 cm 方框内的
+完整点云（`grasp_selection.py` 的 `GENERATION_RANGES_M`），再合并候选，统一做碰撞检查和 NMS。
+碰撞检查始终使用完整点云。细长物体能否被识别取决于周围保留多少桌面，且随场景变化，因此不能只用一个范围。
+`inference.json` 的 `generation_runs` 按范围记录点数及各阶段候选数，`input.npz` 的
+`generation_masks` 记录每个范围实际使用的点。
 
 每次 GraspNet 请求另存到 `grasp-diagnostics/attempt-0001/`，无可行抓姿重试和 B 重新计算依次生成
 `attempt-0002/` 等独立目录，不覆盖前次记录。`--check` 使用 `check-0001/`。
@@ -264,7 +266,7 @@ GraspNet 生成抓姿时只使用离目标可见表面 3 cm 以内的点（`gras
 
 | 文件 | 内容 |
 |---|---|
-| `input.json`、`input.npz` | 帧号/时间/摘要、对象 ID、工作区和标定摘要；实际同帧 RGB-D、内外参、物体 mask、关键点、输入点云及用于生成抓姿的点标记 `near_target`。 |
+| `input.json`、`input.npz` | 帧号/时间/摘要、对象 ID、工作区和标定摘要；实际同帧 RGB-D、内外参、物体 mask、关键点、输入点云及各生成范围的点标记 `generation_masks`。 |
 | `inference.json`、`inference.npz` | 实际采样点云、网络种子与物体判断、解码抓姿、碰撞筛除、NMS 去重及最终抓姿；各阶段数量和编号对应关系。 |
 | `selection.json` | 每个物体在各阶段的匹配数量；候选投影、mask 归属、深度误差和拒绝原因；按关键点距离排序、实际验证顺序、宽度/IK 拒绝原文、间距检查及最终选择。 |
 | `grasp_candidates.png` | 最终 GraspNet 种子投影；`G` 编号对应最终抓姿数组行号，灰色表示未匹配目标物体，不是 DINO 关键点编号。 |

@@ -350,14 +350,14 @@ class Experiment:
             raise ValueError('GraspNet result belongs to a different source snapshot')
 
     def begin_detection(self, sample, ids=None, names=None):
-        from .grasp_selection import GENERATION_CONTEXT_M, build_cloud, near_target_points
+        from .grasp_selection import GENERATION_RANGES_M, build_cloud, generation_masks
         from .grasp_diagnostics import rgbd_digest
         if not usable_observation(sample):
             raise ValueError('Every original object needs a valid point and mask/depth before grasp generation')
         cloud, context = build_cloud(sample['frame']['arrays'], sample['masks'], self.bounds_min, self.bounds_max)
-        near_target = near_target_points(cloud, sample['frame']['arrays'], sample['masks'])
-        context = dict(context, generation_context_m=GENERATION_CONTEXT_M,
-                       generation_point_count=int(near_target.sum()))
+        generation = generation_masks(cloud, sample['frame']['arrays'], sample['masks'])
+        context = dict(context, generation_ranges_m=list(GENERATION_RANGES_M),
+                       generation_point_counts=generation.sum(axis=1).tolist())
         self.detection_count += 1
         diagnostic_id = f"{'check' if self.args.check else 'attempt'}-{self.detection_count:04d}"
         ids = self.ids if ids is None else ids
@@ -367,7 +367,7 @@ class Experiment:
                                 context=context, bounds_min=self.bounds_min.tolist(), bounds_max=self.bounds_max.tolist(),
                                 calibration_sha256=self.camera.manifest['calibration_sha256'],
                                 mode='check' if self.args.check else ('live' if self.args.live else 'preview'))
-        arrays = dict(sample['frame']['arrays'], cloud=cloud, near_target=near_target,
+        arrays = dict(sample['frame']['arrays'], cloud=cloud, generation_masks=generation,
                       masks=sample['masks'], points=sample['points'])
         self.grasp.submit('detect', payload, arrays)
         self.status = 'Generating fixed grasps for this attempt'

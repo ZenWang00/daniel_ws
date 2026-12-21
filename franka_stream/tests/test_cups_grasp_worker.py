@@ -67,7 +67,7 @@ def configured_worker(session=None, *, empty=False, all_collision=False, fail=No
             calls.append(('collision_init', np.array(cloud), voxel_size))
         def detect(self, group, **kwargs):
             calls.append(('collision', kwargs))
-            return np.ones(len(group), bool) if all_collision else np.array([False, True, False, False])
+            return np.ones(len(group), bool) if all_collision else np.arange(len(group)) % 4 == 1
 
     def load():
         if fail == 'load': raise RuntimeError('test model load failed')
@@ -100,7 +100,7 @@ class WorkerDiagnosticsTests(unittest.TestCase):
             metadata, output = worker('detect', payload(), inputs())
             root, report, arrays = self.read(directory)
             self.assertEqual(report['status'], 'complete')
-            self.assertEqual(report['counts'], dict(input_points=5, generation_points=5, sampled_points=20000,
+            self.assertEqual(report['counts'], dict(input_points=5, generation_runs=1, sampled_points=20000,
                 network_seeds=5, objectness_retained=4, objectness_rejected=1,
                 decoded_rows=4, collision_rejected=1, post_collision_rows=3,
                 nms_rejected=1, final_rows=2))
@@ -144,26 +144,42 @@ class WorkerDiagnosticsTests(unittest.TestCase):
             np.testing.assert_array_equal(next_logged, next_plain)
             np.testing.assert_array_equal(logged_calls[0][1], plain_calls[0][1])
 
-    def test_network_sees_only_target_points_but_collision_sees_every_point(self):
+    def test_each_range_runs_once_and_the_pool_is_filtered_against_every_point(self):
         near = np.array([True, True, False, False, False])
+        ranges = np.stack([near, np.ones(5, bool)])
         with tempfile.TemporaryDirectory() as directory:
-            worker, calls, _ = configured_worker(directory)
-            worker('detect', payload(), dict(inputs(), near_target=near))
-            root, report, _ = self.read(directory)
-            forward = next(call[1] for call in calls if call[0] == 'forward')
-            collision = next(call[1] for call in calls if call[0] == 'collision_init')
-            np.testing.assert_array_equal(np.unique(forward[0], axis=0), inputs()['cloud'][near])
-            np.testing.assert_array_equal(collision, inputs()['cloud'])
-            self.assertEqual(report['counts']['input_points'], 5)
-            self.assertEqual(report['counts']['generation_points'], 2)
+            worker, calls, decoded = configured_worker(directory)
+            _, output = worker('detect', payload(), dict(inputs(), generation_masks=ranges))
+            root, report, arrays = self.read(directory)
+            forward = [call[1] for call in calls if call[0] == 'forward']
+            self.assertEqual(len(forward), 2)
+            np.testing.assert_array_equal(np.unique(forward[0][0], axis=0), inputs()['cloud'][near])
+            np.testing.assert_array_equal(np.unique(forward[1][0], axis=0), inputs()['cloud'])
+            collision = [call[1] for call in calls if call[0] == 'collision_init']
+            self.assertEqual(len(collision), 1)
+            np.testing.assert_array_equal(collision[0], inputs()['cloud'])
+            self.assertEqual(calls.count('nms'), 1)
+            np.testing.assert_array_equal(arrays['decoded_rows'], np.concatenate([decoded, decoded]))
+            np.testing.assert_array_equal(arrays['decoded_run'], [0]*4+[1]*4)
+            np.testing.assert_array_equal(arrays['network_seed_run'], [0]*5+[1]*5)
+            np.testing.assert_array_equal(arrays['decoded_seed_indices'], [0, 2, 3, 4, 5, 7, 8, 9])
+            self.assertEqual(report['counts'], dict(input_points=5, generation_runs=2, sampled_points=40000,
+                network_seeds=10, objectness_retained=8, objectness_rejected=2, decoded_rows=8,
+                collision_rejected=2, post_collision_rows=6, nms_rejected=4, final_rows=2))
+            self.assertEqual([run['points'] for run in report['generation_runs']], [2, 5])
+            self.assertEqual([run['decoded_rows'] for run in report['generation_runs']], [4, 4])
+            self.assertEqual([run['post_collision_rows'] for run in report['generation_runs']], [3, 3])
+            self.assertEqual(sum(run['final_rows'] for run in report['generation_runs']), len(output['rows']))
             with np.load(root/'input.npz', allow_pickle=False) as saved:
-                np.testing.assert_array_equal(saved['near_target'], near)
+                np.testing.assert_array_equal(saved['generation_masks'], ranges)
 
-    def test_target_point_mask_must_match_the_cloud(self):
-        worker, _, _ = configured_worker()
-        for near in (np.zeros(5, bool), np.ones(4, bool), np.ones(5)):
-            with self.subTest(near=near), self.assertRaisesRegex(ValueError, 'near the target'):
-                worker('detect', payload(), dict(inputs(), near_target=near))
+    def test_every_range_must_match_the_cloud_and_contain_points(self):
+        for ranges in (np.zeros((1, 5), bool), np.ones((1, 4), bool), np.ones((1, 5)), np.ones(5, bool),
+                       np.stack([np.ones(5, bool), np.zeros(5, bool)])):
+            worker, calls, _ = configured_worker()
+            with self.subTest(ranges=ranges), self.assertRaisesRegex(ValueError, 'every range'):
+                worker('detect', payload(), dict(inputs(), generation_masks=ranges))
+            self.assertEqual(calls, [])
 
     def test_empty_objectness_persists_zero_rows_without_collision_or_nms(self):
         with tempfile.TemporaryDirectory() as directory:
