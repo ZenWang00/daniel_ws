@@ -14,7 +14,7 @@ import numpy as np
 from . import BASELINE_COMMIT
 from .camera import D405
 from .control_diagnostics import ControlTrace
-from .control import CAPTURE_SPEED, DEFAULT_STICK_SPEED, validate_stick_speed
+from .control import CAPTURE_RADIUS_M, CAPTURE_SPEED, DEFAULT_STICK_SPEED, validate_stick_speed
 from .display import render, input_mapping
 from .input import CupPad, InputGate
 from .ipc import WorkerClient, atomic_json
@@ -402,7 +402,8 @@ class Experiment:
         atomic_json(self.directory/f'attempt-{self.attempt}.json', dict(frame_id=sample['frame']['frame_id'],
                     captured_at=sample['frame']['captured_at'], ids=self.ids, weights=self.weights, grasps=grasps,
                     trigger='initialization' if first else 'B', replan_requested_at=requested_at))
-        self.status = 'Ready: center stick; A captures within 5 cm; B refreshes poses; LB unused'
+        self.status = (f'Ready: center stick; A captures within {CAPTURE_RADIUS_M*100:g} cm; '
+                       'B refreshes poses; LB unused')
         frame_id = sample['frame']['frame_id']
         self.announce(f'READY: feasible grasp set installed; attempt={self.attempt}; '
                       f'grasp_generation={self.detection_count}; frame={frame_id}; objects={len(grasps)}. '

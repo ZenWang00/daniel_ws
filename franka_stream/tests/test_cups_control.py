@@ -111,12 +111,12 @@ def test_stick_speed_does_not_change_a_confirmed_capture_route():
 
 
 def test_capture_checks_grasp_not_pregrasp_and_does_not_auto_lock():
-    g = grasp(pre=(.3,0,.3), close=(.4,0,.3))
+    g = grasp(pre=(.28,0,.3), close=(.4,0,.3))
     c = Controller([g], [1.], [1,0,0])
     state = {"pose": np.array(g["pregrasp_pose_world"])}
     result = c.step([0,0], True, True, state)
     assert result["phase"] == "approach" and result["event"] == "capture_rejected"
-    assert result["capture_state"]["distance_m"] == pytest.approx(.1)
+    assert result["capture_state"]["distance_m"] == pytest.approx(.12)
     state["pose"] = np.array(g["close_pose_world"])
     result = c.step([0,0], False, True, state)
     assert result["phase"] == "approach" and c.core.locked_index is None
@@ -320,12 +320,22 @@ def test_measured_stage_completion_resets_the_wall_clock_deadline():
     assert c.step([0,0],False,True,state)["error"] == "approach_timeout"
 
 
+@pytest.mark.parametrize('offset,accepted', [(.0501,True), (.07,True), (.0999,True), (.1001,False)])
+def test_a_is_accepted_within_ten_centimetres_of_the_grasp(offset, accepted):
+    c = Controller([grasp()], [1.], [1,0,0])
+    result = c.step([0,0], True, True, dict(pose=np.array([.37,offset,.3,0,0,0,1.])))
+    assert result['capture_state']['capture_radius_m'] == .1
+    assert result['capture_state']['ready'] is accepted
+    assert result['phase'] == ('advancing' if accepted else 'approach')
+    assert result['event'] == (None if accepted else 'capture_rejected')
+
+
 @pytest.mark.parametrize('lag', [1., .1])
 def test_longest_capture_from_the_sphere_finishes_at_one_centimetre_per_second(lag):
-    """5 cm beyond the grasp is 12 cm from the pregrasp: over 8 s in one stage."""
+    """10 cm beyond the grasp is 17 cm from the pregrasp: over 8 s in one stage."""
     now = [0.]
     c = Controller([grasp(pre=(.3,0,.3), close=(.37,0,.3))], [1.], [1,0,0], clock=lambda: now[0])
-    pose = np.array([.4199,0,.3,0,0,0,1.])
+    pose = np.array([.4699,0,.3,0,0,0,1.])
     result = c.step([0,0], True, True, dict(pose=pose))
     assert result['phase'] == 'advancing'
     peak = 0.
@@ -340,4 +350,4 @@ def test_longest_capture_from_the_sphere_finishes_at_one_centimetre_per_second(l
         result = c.step([0,0], False, True, dict(pose=pose))
     assert result['event'] == 'grasp_pose_reached'
     assert peak <= .0101
-    assert 17. < now[0] < 21.
+    assert 22. < now[0] < 26.

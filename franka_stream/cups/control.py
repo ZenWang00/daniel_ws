@@ -21,6 +21,8 @@ DEFAULT_STICK_SPEED = .01
 BASELINE_STICK_SPEED = .14
 # Translation after A. The simulation baseline default is .04 m/s.
 CAPTURE_SPEED = .01
+# A is accepted within this distance of the grasp pose. The baseline uses .05 m.
+CAPTURE_RADIUS_M = .10
 MIN_STAGE_TIMEOUT_S = 8.
 STAGE_TIMEOUT_MARGIN_S = 5.
 
@@ -75,10 +77,10 @@ class Controller:
         i = self.core.current_index
         if i is None:
             return dict(ready=False, distance_m=None, selected=None)
-        distance, ready = assess_capture(measured, self.core.selected_pose)
-        return dict(ready=ready, distance_m=distance, selected=i,
+        distance, _ = assess_capture(measured, self.core.selected_pose)
+        return dict(ready=distance <= CAPTURE_RADIUS_M, distance_m=distance, selected=i,
                     confidence=float(self.core.confidence[i]), capture_center="grasp",
-                    capture_radius_m=.05)
+                    capture_radius_m=CAPTURE_RADIUS_M)
 
     def _result(self, pose, gripper=None, *, event=None):
         return dict(pose=np.asarray(pose, dtype=float).copy(), gripper=gripper,
