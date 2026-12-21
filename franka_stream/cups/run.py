@@ -14,7 +14,7 @@ import numpy as np
 from . import BASELINE_COMMIT
 from .camera import D405
 from .control_diagnostics import ControlTrace
-from .control import DEFAULT_STICK_SPEED, validate_stick_speed
+from .control import CAPTURE_SPEED, DEFAULT_STICK_SPEED, validate_stick_speed
 from .display import render, input_mapping
 from .input import CupPad, InputGate
 from .ipc import WorkerClient, atomic_json
@@ -235,6 +235,7 @@ class Experiment:
                     requires_lb=False, input_policy='neutral_stick_then_direct_a_confirm_v1',
                     replan_button='B', grasp_completion_policy='manual_verification_no_auto_release_v1',
                     stick_speed_m_s=self.stick_speed,
+                    capture_speed_m_s=CAPTURE_SPEED,
                     controller_health=controller_health,
                     camera=self.camera.manifest, cups_fixed_per_attempt=True,
                     initial_frame=frame_payload(frame), camera_startup=frame['startup_stability'],
@@ -247,6 +248,7 @@ class Experiment:
         self.log('startup', robot_frame=snapshot['frame'], calibration=self.camera.manifest,
                  gamepad=self.pad.name, fk_errors=self.validator.fk_errors, requires_lb=False,
                  stick_speed_m_s=self.stick_speed,
+                 capture_speed_m_s=CAPTURE_SPEED,
                  controller_health=controller_health,
                  input_policy='neutral_stick_then_direct_a_confirm_v1')
         return frame
@@ -752,6 +754,7 @@ class Experiment:
             report = self.control_trace.failure(error, now, wall_time)
             report.update(live=self.args.live, status=self.status, baseline_commit=BASELINE_COMMIT,
                           stick_speed_m_s=self.stick_speed,
+                          capture_speed_m_s=CAPTURE_SPEED,
                           grasp_generation=self.detection_count,
                           elapsed_s=max(0., now-self.started_at),
                           execution_stage='initialization' if self.loop_started_at is None else 'control_loop',
@@ -832,7 +835,7 @@ def main(argv=None):
     parser.add_argument('--insertion-geometry', help='Optional measured geometry JSON; default derives geometry from RGB-D keypoints')
     parser.add_argument('--device', default='/dev/input/js0')
     parser.add_argument('--stick-speed', type=validate_stick_speed, default=DEFAULT_STICK_SPEED,
-                        metavar='MPS', help='Joystick target progression in (0, 0.14] m/s (default: 0.03)')
+                        metavar='MPS', help='Joystick target progression in (0, 0.14] m/s (default: 0.01)')
     parser.add_argument('--bounds-min', nargs=3, type=float, default=[0., -.7, .02])
     parser.add_argument('--bounds-max', nargs=3, type=float, default=[.85, .7, .90])
     parser.add_argument('--keypoint-min-z', type=float, default=DEFAULT_KEYPOINT_MIN_Z, metavar='M',

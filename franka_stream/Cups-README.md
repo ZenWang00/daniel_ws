@@ -152,19 +152,21 @@ python3 docker/station.py cups --live --calibration camera_calibration/baselines
 按下或松开 LB 均不影响手动移动、自动接近或夹爪闭合。** 首次推动摇杆或按下新的 A 时，
 若夹爪未张开，先张开并等待反馈，期间保持机械臂位置；仅将摇杆回中不会自动张爪。
 
-手柄目标推进参数默认 **0.03 m/s（3 cm/s）**，原三杯参数为 0.14 m/s。
-可在启动命令追加 `--stick-speed 0.01` 降为 1 cm/s；参数单位为 m/s，接受有限的
-`0 < 值 <= 0.14`。例如当前 mount04 标定下的低速启动：
+手柄目标推进参数默认 **0.01 m/s（1 cm/s）**，原三杯参数为 0.14 m/s。
+可在启动命令追加 `--stick-speed 0.03` 提高到 3 cm/s；参数单位为 m/s，接受有限的
+`0 < 值 <= 0.14`。例如当前 mount04 标定下的启动：
 
 ```bash
-python3 docker/station.py cups --live --stick-speed 0.01 --calibration camera_calibration/d405_franka_mount04_4poses_v1.json --api-config franka_stream/.env.cups
+python3 docker/station.py cups --live --calibration camera_calibration/d405_franka_mount04_4poses_v1.json --api-config franka_stream/.env.cups
 ```
 
-此参数仅调整摇杆驱动的目标推进，默认首次满推在 20 ms 内推进水平目标 0.6 mm，
+此参数仅调整摇杆驱动的目标推进，默认首次满推在 20 ms 内推进水平目标 0.2 mm，
 半推对应更小增量。原算法会保留未执行的目标领先量（最多 3 cm），并随接近进度调整高度和姿态，
 所以该数值不是实际末端、关节或角速度的硬限制，也不能保证不会触发已有的速度/加速度保护。
-A 确认后的自动接近参数仍为 0.04 m/s；速度配置在 B 重新计算后保留，
-写入 `session.json`、启动事件及 `fault.json` 的 `stick_speed_m_s`。
+A 确认后的自动平移固定为 0.01 m/s（`cups/control.py` 的 `CAPTURE_SPEED`），转姿态仍为 1.2 rad/s，
+两者都不受 `--stick-speed` 影响。每段超时为该段路程所需时间加 5 s，且不少于 8 s。
+速度配置在 B 重新计算后保留，写入 `session.json`、启动事件及 `fault.json` 的
+`stick_speed_m_s` 和 `capture_speed_m_s`。
 
 末端距当前选中 **grasp** 不超过 5 cm 时，按新的 A 键按下沿确认；原状态机依次沿基坐标
 X、Y、Z 到 pre-grasp，再调整姿态、接近并闭合夹爪。A 在忙碌时不会提交第二次抓取。

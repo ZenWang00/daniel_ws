@@ -64,10 +64,10 @@ def test_stick_speed_sets_first_planar_increment_without_diagonal_boost(speed, s
     c = Controller([grasp()], [1.], [1, 0, 0], **kwargs)
     measured = np.array([.2, 0., .3, 0., 0., 0., 1.])
     result = c.step(stick, False, True, dict(pose=measured))
-    expected_speed = .03 if speed is None else speed
+    expected_speed = .01 if speed is None else speed
     expected = np.asarray(stick) / max(1., np.linalg.norm(stick)) * expected_speed * .02
     np.testing.assert_allclose(result['pose'][:2] - measured[:2], expected, atol=1e-15)
-    assert c.core.capture_speed == .04
+    assert c.core.capture_speed == .01
 
 
 @pytest.mark.parametrize('speed', [0., -.01, float('nan'), float('inf'), float('-inf'), .141])
@@ -179,7 +179,7 @@ def test_unconfirmed_result_preserves_existing_core_and_custom_speed():
     assert result['phase'] == 'grasp_complete'
     assert c.core is old_core
     assert c.core.approach_speed == .01
-    assert c.core.capture_speed == .04
+    assert c.core.capture_speed == .01
 
 
 @pytest.mark.parametrize("status,error", [("timeout", "late"), ("rejected", "no"),
@@ -284,14 +284,15 @@ def test_live_already_open_hand_proceeds_without_redundant_open():
     assert result["pose"][0] > state["pose"][0]
 
 
-def test_stage_timeout_uses_eight_actual_seconds_when_loop_is_slow():
+def test_stage_timeout_uses_actual_seconds_when_loop_is_slow():
     now = [0.]
     c = Controller([grasp()], [1.], [1,0,0], clock=lambda:now[0])
     state = {"pose":np.array([.36,.01,.32,0,0,0,1.])}
     assert c.step([0,0],True,True,state)["phase"] == "advancing"
-    now[0] = 7.99
+    # X runs from .36 to the .30 pregrasp: 6 s at 1 cm/s plus the 5 s margin.
+    now[0] = 10.99
     assert c.step([0,0],False,True,state)["phase"] == "advancing"
-    now[0] = 8.01
+    now[0] = 11.01
     result = c.step([0,0],False,True,state)
     assert result["phase"] == "capture_stopped" and result["error"] == "approach_timeout"
     assert result["gripper"] is None
@@ -313,5 +314,29 @@ def test_measured_stage_completion_resets_the_wall_clock_deadline():
     assert c.core.capture_route.stage == "y"
     now[0] = 8.1
     assert c.step([0,0],False,True,state)["phase"] == "advancing"
+    now[0] = 15.59  # Y is short, so it keeps the original 8 s.
+    assert c.step([0,0],False,True,state)["phase"] == "advancing"
     now[0] = 15.61
     assert c.step([0,0],False,True,state)["error"] == "approach_timeout"
+
+
+@pytest.mark.parametrize('lag', [1., .1])
+def test_longest_capture_from_the_sphere_finishes_at_one_centimetre_per_second(lag):
+    """5 cm beyond the grasp is 12 cm from the pregrasp: over 8 s in one stage."""
+    now = [0.]
+    c = Controller([grasp(pre=(.3,0,.3), close=(.37,0,.3))], [1.], [1,0,0], clock=lambda: now[0])
+    pose = np.array([.4199,0,.3,0,0,0,1.])
+    result = c.step([0,0], True, True, dict(pose=pose))
+    assert result['phase'] == 'advancing'
+    peak = 0.
+    while result['phase'] == 'advancing':
+        stage = c.core.capture_route.stage
+        step = lag*(result['pose'][:3]-pose[:3])
+        if stage == 'x' and pose[0] > .306:
+            peak = max(peak, np.linalg.norm(step)/.02)
+        pose[:3] += step
+        now[0] += .02
+        result = c.step([0,0], False, True, dict(pose=pose))
+    assert result['event'] == 'grasp_pose_reached'
+    assert peak <= .0101
+    assert 17. < now[0] < 21.

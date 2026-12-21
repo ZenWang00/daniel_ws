@@ -94,8 +94,8 @@ class CupsLauncherTests(unittest.TestCase):
         self.assertIn('OPENAI_API_KEY', runtime)
         self.assertIn('MASK_SELECTION_MODEL', runtime)
         self.assertIn('CUPS_MODEL', runtime)
-        self.assertEqual(runtime[runtime.index('--stick-speed') + 1], '0.03')
-        self.assertIn('joystick target progression=0.03 m/s', output.getvalue())
+        self.assertEqual(runtime[runtime.index('--stick-speed') + 1], '0.01')
+        self.assertIn('joystick target progression=0.01 m/s', output.getvalue())
         for command in commands[:-1]:
             self.assertNotIn('MASK_SELECTION_MODEL', command)
             self.assertNotIn('CUPS_MODEL', command)
@@ -151,8 +151,8 @@ class CupsLauncherTests(unittest.TestCase):
 
     def test_planner_task_and_speed_are_forwarded_without_changing_worker_commands(self):
         task = '抓取黑色管子并将其插入杯子'
-        for options, speed in ((['--task', task], '0.03'),
-                               (['--insert', '--insertion-speed', '0.01'], '0.01')):
+        for options, speed in ((['--task', task], '0.01'),
+                               (['--insert', '--insertion-speed', '0.02'], '0.02')):
             with self.subTest(options=options), tempfile.TemporaryDirectory() as folder:
                 result, commands, _, _, _, _ = self.launch(Path(folder), options)
                 self.assertEqual(result, 0)

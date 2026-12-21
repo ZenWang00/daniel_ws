@@ -17,8 +17,12 @@ from ReKepLab.ReKep.cup_pair_control import CupPairControl
 from ReKepLab.ReKep.grasp_capture import assess_capture
 
 
-DEFAULT_STICK_SPEED = .03
+DEFAULT_STICK_SPEED = .01
 BASELINE_STICK_SPEED = .14
+# Translation after A. The simulation baseline default is .04 m/s.
+CAPTURE_SPEED = .01
+MIN_STAGE_TIMEOUT_S = 8.
+STAGE_TIMEOUT_MARGIN_S = 5.
 
 
 def validate_stick_speed(value):
@@ -58,7 +62,14 @@ class Controller:
         self.core = CupPairControl(
             [g["pregrasp_pose_world"] for g in grasps],
             [g["close_pose_world"] for g in grasps], self.weights, self.camera_right,
-            approach_speed=self.stick_speed)
+            approach_speed=self.stick_speed, capture_speed=CAPTURE_SPEED)
+
+    def _stage_timeout(self):
+        """Commanded travel time of the current capture stage plus a stall margin."""
+        route = self.core.capture_route
+        index = min(route.stages.index(route.stage), len(route.waypoints)-2)
+        length = np.linalg.norm(route.waypoints[index+1, :3] - route.waypoints[index, :3])
+        return max(MIN_STAGE_TIMEOUT_S, length/self.core.capture_speed + STAGE_TIMEOUT_MARGIN_S)
 
     def _measure(self, measured):
         i = self.core.current_index
@@ -216,9 +227,10 @@ class Controller:
             self._advance_steps = 0
             self._stage_started = self.clock()
         self._advance_steps += 1
-        # The original gives each stage eight enabled simulation seconds. On
-        # hardware use elapsed monotonic time; a slower GUI/control loop must
-        # not silently lengthen that deadline. Numerical controller dt is fixed.
-        if self.clock() - self._stage_started >= 8.:
+        # The original gives each stage eight enabled simulation seconds. A long
+        # stage at the hardware speed needs more than that by itself. Use elapsed
+        # monotonic time; a slower GUI/control loop must not silently lengthen
+        # the deadline. Numerical controller dt is fixed.
+        if self.clock() - self._stage_started >= self._stage_timeout():
             return self._abort(measured, "approach_timeout", cancel=False)
         return self._result(target)

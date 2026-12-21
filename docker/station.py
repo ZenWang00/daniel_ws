@@ -433,7 +433,7 @@ def capture_cups_controller_logs(session, env, phase):
 
 def run_cups(args, env):
     """Own this session's containers, while keeping ROS and GPU processes separate."""
-    stick_speed = float(getattr(args, 'stick_speed', .03))
+    stick_speed = float(getattr(args, 'stick_speed', .01))
     if not math.isfinite(stick_speed) or not 0 < stick_speed <= .14:
         raise ValueError('--stick-speed must be finite and greater than 0, up to 0.14 m/s')
     insertion_speed = getattr(args, 'insertion_speed', None)
@@ -635,8 +635,8 @@ def main(argv=None):
     p.add_argument('--task', help='Task instruction; VLM chooses supported pick/insert stages')
     p.add_argument('--insertion-speed', type=float, help='Insertion cursor speed; defaults to --stick-speed')
     p.add_argument('--insertion-geometry', help='Optional measured geometry JSON in workspace; default uses observed RGB-D keypoints')
-    p.add_argument('--stick-speed', type=float, default=.03, metavar='MPS',
-                   help='Joystick target progression in m/s (0 < MPS <= 0.14; default: 0.03); not a physical speed limit')
+    p.add_argument('--stick-speed', type=float, default=.01, metavar='MPS',
+                   help='Joystick target progression in m/s (0 < MPS <= 0.14; default: 0.01); not a physical speed limit')
     p.add_argument('--bounds-min', type=float, nargs=3, metavar=('X', 'Y', 'Z'),
                    help='Minimum commanded workspace corner in Franka base metres')
     p.add_argument('--bounds-max', type=float, nargs=3, metavar=('X', 'Y', 'Z'),
