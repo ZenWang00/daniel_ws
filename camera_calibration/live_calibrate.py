@@ -437,6 +437,26 @@ def make_detector(args):
     return lambda gray: cv2.aruco.detectMarkers(gray, dictionary, parameters=parameters)
 
 
+def camera_start_diagnostics(sdk=rs):
+    """Describe SDK-visible devices after a failed start, without opening streams."""
+    report = {"sdk_version": getattr(sdk, "__version__", "unknown"), "visible_devices": []}
+    try:
+        context = sdk.context()
+        for device in context.query_devices():
+            info = {}
+            for name in ("name", "serial_number", "physical_port", "usb_type_descriptor"):
+                try:
+                    key = getattr(sdk.camera_info, name)
+                    if device.supports(key):
+                        info[name] = device.get_info(key)
+                except (RuntimeError, AttributeError) as exc:
+                    info[name + "_error"] = str(exc)
+            report["visible_devices"].append(info)
+    except Exception as exc:
+        report["enumeration_error"] = str(exc)
+    return report
+
+
 def main(argv=None):
     args = parse_args(argv)
     root = args.output
@@ -451,6 +471,7 @@ def main(argv=None):
     paths, poses = [], []
     pipeline = rs.pipeline()
     started = False
+    camera_start_attempted = False
     fatal_error = None
     finishing = False
     window_closed = False
@@ -480,9 +501,12 @@ def main(argv=None):
             config.enable_device(args.serial)
         config.enable_stream(rs.stream.color, args.width, args.height, rs.format.bgr8, args.fps)
         config.enable_stream(rs.stream.depth, args.width, args.height, rs.format.z16, args.fps)
+        print(f"[calibration-camera] SDK serial filter: {args.serial or 'auto (mapped USB device)'}", flush=True)
+        camera_start_attempted = True
         profile = pipeline.start(config)
         started = True
         serial = profile.get_device().get_info(rs.camera_info.serial_number)
+        print(f"[calibration-camera] Connected SDK serial: {serial}", flush=True)
         depth_scale = profile.get_device().first_depth_sensor().get_depth_scale()
         align = rs.align(rs.stream.color)
         cv2.namedWindow(title, cv2.WINDOW_NORMAL)
@@ -559,6 +583,15 @@ def main(argv=None):
         result = 130
     except Exception as exc:
         print(f"Calibration session error: {exc}", file=sys.stderr, flush=True)
+        if camera_start_attempted and not started:
+            diagnostics = {"error": str(exc), "requested_sdk_serial": args.serial,
+                           **camera_start_diagnostics()}
+            print("[calibration-camera] " + json.dumps(diagnostics, ensure_ascii=False),
+                  file=sys.stderr, flush=True)
+            try:
+                atomic_json(root / "camera_start_error.json", diagnostics)
+            except OSError as write_error:
+                print(f"Could not save camera diagnostics: {write_error}", file=sys.stderr, flush=True)
         result = 2
     finally:
         robot.close()

@@ -79,6 +79,33 @@ class CalibrationLauncherTests(unittest.TestCase):
                     self.assertEqual(station.main(['calibrate', '--output', output]), 2)
                 launch.assert_not_called()
 
+    def test_usb_serial_is_never_automatically_used_as_sdk_serial(self):
+        cases = [([], 'camera-123', None),
+                 (['--serial', 'optical-456'], 'camera-123', 'optical-456'),
+                 (['--usb-serial', 'usb-789'], 'usb-789', None),
+                 (['--usb-serial', 'usb-789', '--serial', 'optical-456'], 'usb-789', 'optical-456')]
+        for options, usb_serial, sdk_serial in cases:
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as folder:
+                env = self.environment(folder)
+                calls = []
+                fake_relay = SimpleNamespace(make_ssh_command=lambda *a: ['ssh', *a],
+                    run_session=lambda command, ssh, **kw: calls.append(command) or 0)
+                fake_spec = SimpleNamespace(loader=SimpleNamespace(exec_module=lambda _: None))
+                with patch.object(station, 'ROOT', Path(folder)), \
+                     patch.object(station, 'make_environment', return_value=env), \
+                     patch.object(station.shutil, 'which', return_value='/usr/bin/ssh'), \
+                     patch.object(station, 'compose_prefix', return_value=['docker', 'compose']), \
+                     patch.object(station.importlib.util, 'spec_from_file_location', return_value=fake_spec), \
+                     patch.object(station.importlib.util, 'module_from_spec', return_value=fake_relay), \
+                     patch.object(station.subprocess, 'run'), patch('sys.stdout', io.StringIO()):
+                    self.assertEqual(station.main(['calibrate', *options]), 0)
+                self.assertEqual(env['DANIEL_D405_SERIAL'], usb_serial)
+                if sdk_serial is None:
+                    self.assertNotIn('--serial', calls[0])
+                else:
+                    self.assertEqual(calls[0][calls[0].index('--serial') + 1], sdk_serial)
+                self.assertNotIn(usb_serial, calls[0])
+
     def test_solve_only_needs_no_ssh_camera_gui_or_reader(self):
         with tempfile.TemporaryDirectory() as folder:
             session = Path(folder) / 'saved'

@@ -320,6 +320,8 @@ def compose_prefix(env, devices=False, gui=False, *, camera_only=False) -> list[
             raise ValueError(f'Device is absent or not a character device: {camera}')
         env.update(DANIEL_D405_DEVICE=str(camera), DANIEL_USB_GID=str(camera.stat().st_gid),
                    DANIEL_D405_SERIAL=cameras[0]['serial'])
+        print(f'[daniel-camera] USB node {camera}; USB serial {cameras[0]["serial"]}',
+              file=sys.stderr, flush=True)
         command += ['-f', str(HERE / 'compose.camera.yaml')]
     if gui:
         display = env.get('DISPLAY', '')
@@ -380,8 +382,10 @@ def run_calibrate(args, env):
         raise ValueError('Use an OpenCV ArUco DICT_ dictionary name')
     if not shutil.which('ssh'):
         raise ValueError('Calibration needs the host OpenSSH client (ssh)')
-    if args.serial:
-        env['DANIEL_D405_SERIAL'] = args.serial
+    # USB iSerial and the SDK's optical serial are separate identifiers. Only
+    # the USB selector chooses a host node; never feed it to enable_device().
+    if args.usb_serial:
+        env['DANIEL_D405_SERIAL'] = args.usb_serial
     session = (ROOT / (args.output or ('tmp/d405-calibration/' +
                datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S_%fZ')))).resolve()
     mounted_session = container_path(str(session))
@@ -399,8 +403,10 @@ def run_calibrate(args, env):
     command = prefix + ['run', '--rm', '--no-deps', '-T', '-i', '--name', name,
                         'runtime', 'python', str(CONTAINER_ROOT / 'camera_calibration/live_calibrate.py'),
                         '--robot-source', 'stdin', '--output', mounted_session,
-                        '--serial', env['DANIEL_D405_SERIAL'], '--dictionary', args.dictionary,
+                        '--dictionary', args.dictionary,
                         '--marker-id', str(args.marker_id), '--marker-size-m', str(args.marker_size_m)]
+    if args.serial:
+        command += ['--serial', args.serial]
     print(f'[daniel-calibrate] Passive state reads only; session: {session}', flush=True)
     try:
         return relay.run_session(command, ssh_command, env=env)
@@ -603,7 +609,8 @@ def main(argv=None):
     p = sub.add_parser('calibrate', help='Interactive D405 calibration with passive M70q state reads; no motion commands')
     p.add_argument('--solve-only', metavar='SESSION', help='Recompute a saved session without camera, GUI, SSH or robot access')
     p.add_argument('--output', help='New session directory inside the workspace; default: tmp/d405-calibration/<UTC>')
-    p.add_argument('--serial', help='D405 serial; otherwise use DANIEL_D405_SERIAL or the only D405')
+    p.add_argument('--serial', help='Optional RealSense SDK serial; default: SDK selects the mapped D405')
+    p.add_argument('--usb-serial', help='Host USB serial for device mapping; default: DANIEL_D405_SERIAL or the only D405')
     p.add_argument('--dictionary', default='DICT_6X6_50')
     p.add_argument('--marker-id', type=int, default=2)
     p.add_argument('--marker-size-m', type=float, default=.040)

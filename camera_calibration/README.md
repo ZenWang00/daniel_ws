@@ -48,9 +48,16 @@ python3 docker/station.py calibrate --output tmp/d405-calibration/my-session \
   --serial CAMERA_SERIAL --dictionary DICT_6X6_50 --marker-id 2 --marker-size-m 0.040
 ```
 
-将 `CAMERA_SERIAL` 替换为实际序列号；只有一台 D405 时可省略 `--serial`。
+将 `CAMERA_SERIAL` 替换为 RealSense SDK 的相机序列号；只有一台 D405 时应省略
+`--serial`，由 SDK 使用映射进容器的设备。USB 描述符序列号与 SDK 相机序列号可能
+不同，程序不会自动将前者传给 SDK。多台 D405 时，用 `--usb-serial` 或既有
+`DANIEL_D405_SERIAL` 配置选择宿主 USB 节点；`--serial` 仅是可选的 SDK 精确筛选。
 地址可用 `--ssh-host`、`--remote-reader`、`--robot-ip` 覆盖；完整参数见
 `python3 docker/station.py calibrate --help`。
+
+启动时分别打印 USB 节点／USB 序列号和实际 SDK 序列号。相机启动失败时，会打印
+SDK 可见设备列表及请求的 SDK 序列号，并保存 `camera_start_error.json`。
+这些信息用于区分错误的设备筛选与 SDK 无法访问设备的情况。
 
 ### 一次性准备与更新
 

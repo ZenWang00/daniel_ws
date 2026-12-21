@@ -16,7 +16,7 @@ import numpy as np
 
 import live_calibrate
 from live_calibrate import (CaptureWindow, SolveWorker, StreamRobotObserver,
-                            atomic_json, parse_args, save_capture)
+                            atomic_json, camera_start_diagnostics, parse_args, save_capture)
 
 
 def payload(index=0, x=0., idle=True, tool_x=0.):
@@ -248,8 +248,8 @@ class PersistenceTests(unittest.TestCase):
 
 class SolverLifecycleTests(unittest.TestCase):
     def test_gui_exit_and_camera_failure_drain_pending_capture_and_solver(self):
-        for camera_failure in (False, True):
-            with self.subTest(camera_failure=camera_failure), tempfile.TemporaryDirectory() as directory:
+        for failure in (None, "unplug", "startup"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory) / "session"
                 args = parse_args(["--output", str(root)])
                 robot = stable_observer()
@@ -266,11 +266,13 @@ class SolverLifecycleTests(unittest.TestCase):
                 pipeline = Mock()
                 pipeline.start.return_value.get_device.return_value.get_info.return_value = "synthetic"
                 pipeline.start.return_value.get_device.return_value.first_depth_sensor.return_value.get_depth_scale.return_value = .001
-                pipeline.poll_for_frames.side_effect = [False, RuntimeError("Camera unplugged")] if camera_failure else None
-                if not camera_failure:
+                pipeline.poll_for_frames.side_effect = [False, RuntimeError("Camera unplugged")] if failure == "unplug" else None
+                if failure != "unplug":
                     pipeline.poll_for_frames.return_value = False
                 else:
                     pipeline.stop.side_effect = RuntimeError("USB shutdown failed")
+                if failure == "startup":
+                    pipeline.start.side_effect = RuntimeError("No device connected")
                 def delayed_save(*arguments):
                     time.sleep(.04)
                     return save_capture(*arguments)
@@ -285,15 +287,37 @@ class SolverLifecycleTests(unittest.TestCase):
                     stack.enter_context(patch("live_calibrate.cv2.waitKey", side_effect=lambda _: next(keys, ord("q"))))
                     stack.enter_context(patch("live_calibrate.cv2.getWindowProperty", return_value=1))
                     stack.enter_context(patch("live_calibrate.save_capture", side_effect=delayed_save))
+                    probe = stack.enter_context(patch("live_calibrate.camera_start_diagnostics", return_value={
+                        "sdk_version": "fake", "visible_devices": [{"serial_number": "optical-456"}]}))
                     stack.enter_context(patch("sys.stdout", io.StringIO()))
                     stack.enter_context(patch("sys.stderr", io.StringIO()))
                     code = live_calibrate.main([])
-                self.assertEqual(code, 2 if camera_failure else 0)
+                self.assertEqual(code, 2 if failure else 0)
                 solver.close.assert_called_once()
-                solver.submit.assert_called_once()
-                self.assertEqual(len(json.loads((root / "session.json").read_text())["samples"]), 1)
-                self.assertTrue((root / "samples/pose_001/sample.json").is_file())
+                if failure == "startup":
+                    probe.assert_called_once()
+                    solver.submit.assert_not_called()
+                    diagnostics = json.loads((root / "camera_start_error.json").read_text())
+                    self.assertEqual(diagnostics["error"], "No device connected")
+                    self.assertIsNone(diagnostics["requested_sdk_serial"])
+                    self.assertEqual(diagnostics["visible_devices"][0]["serial_number"], "optical-456")
+                else:
+                    probe.assert_not_called()
+                    solver.submit.assert_called_once()
+                    self.assertEqual(len(json.loads((root / "session.json").read_text())["samples"]), 1)
+                    self.assertTrue((root / "samples/pose_001/sample.json").is_file())
                 fake_robot.close.assert_called_once()
+
+    def test_camera_diagnostics_report_sdk_id_and_enumeration_failure_without_streaming(self):
+        camera_info = SimpleNamespace(name="name", serial_number="serial", physical_port="port", usb_type_descriptor="usb")
+        device = SimpleNamespace(supports=lambda key: key in ("name", "serial"),
+                                 get_info=lambda key: {"name": "Intel RealSense D405", "serial": "optical-456"}[key])
+        context = SimpleNamespace(query_devices=lambda: [device])
+        sdk = SimpleNamespace(__version__="fake", camera_info=camera_info, context=lambda: context)
+        self.assertEqual(camera_start_diagnostics(sdk)["visible_devices"],
+                         [{"name": "Intel RealSense D405", "serial_number": "optical-456"}])
+        sdk.context = Mock(side_effect=RuntimeError("device access denied"))
+        self.assertIn("device access denied", camera_start_diagnostics(sdk)["enumeration_error"])
 
     def test_older_slow_result_cannot_publish_over_new_revision_and_finish_drains(self):
         with tempfile.TemporaryDirectory() as directory:
