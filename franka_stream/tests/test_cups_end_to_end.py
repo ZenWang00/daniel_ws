@@ -216,6 +216,9 @@ class EndToEndTests(unittest.TestCase):
                 atomic_json(destination/'input.json', payload)
                 self.assertTrue(np.isfinite(arrays['points']).all())
                 self.assertTrue(arrays['masks'].any())
+                self.assertEqual(arrays['near_target'].shape, (len(arrays['cloud']),))
+                self.assertEqual(payload['context']['generation_context_m'], .03)
+                self.assertEqual(payload['context']['generation_point_count'], arrays['near_target'].sum())
                 rows = np.ones((0 if empty_detection else 1, 17))
                 _save_arrays(destination/'inference.npz', dict(final_rows=rows, decoded_rows=rows,
                             post_collision_rows=rows, sampled_cloud=arrays['cloud'][:20]))

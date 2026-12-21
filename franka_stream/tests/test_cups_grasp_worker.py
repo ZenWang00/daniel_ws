@@ -100,7 +100,7 @@ class WorkerDiagnosticsTests(unittest.TestCase):
             metadata, output = worker('detect', payload(), inputs())
             root, report, arrays = self.read(directory)
             self.assertEqual(report['status'], 'complete')
-            self.assertEqual(report['counts'], dict(input_points=5, sampled_points=20000,
+            self.assertEqual(report['counts'], dict(input_points=5, generation_points=5, sampled_points=20000,
                 network_seeds=5, objectness_retained=4, objectness_rejected=1,
                 decoded_rows=4, collision_rejected=1, post_collision_rows=3,
                 nms_rejected=1, final_rows=2))
@@ -143,6 +143,27 @@ class WorkerDiagnosticsTests(unittest.TestCase):
             np.testing.assert_array_equal(first['rows'], second['rows'])
             np.testing.assert_array_equal(next_logged, next_plain)
             np.testing.assert_array_equal(logged_calls[0][1], plain_calls[0][1])
+
+    def test_network_sees_only_target_points_but_collision_sees_every_point(self):
+        near = np.array([True, True, False, False, False])
+        with tempfile.TemporaryDirectory() as directory:
+            worker, calls, _ = configured_worker(directory)
+            worker('detect', payload(), dict(inputs(), near_target=near))
+            root, report, _ = self.read(directory)
+            forward = next(call[1] for call in calls if call[0] == 'forward')
+            collision = next(call[1] for call in calls if call[0] == 'collision_init')
+            np.testing.assert_array_equal(np.unique(forward[0], axis=0), inputs()['cloud'][near])
+            np.testing.assert_array_equal(collision, inputs()['cloud'])
+            self.assertEqual(report['counts']['input_points'], 5)
+            self.assertEqual(report['counts']['generation_points'], 2)
+            with np.load(root/'input.npz', allow_pickle=False) as saved:
+                np.testing.assert_array_equal(saved['near_target'], near)
+
+    def test_target_point_mask_must_match_the_cloud(self):
+        worker, _, _ = configured_worker()
+        for near in (np.zeros(5, bool), np.ones(4, bool), np.ones(5)):
+            with self.subTest(near=near), self.assertRaisesRegex(ValueError, 'near the target'):
+                worker('detect', payload(), dict(inputs(), near_target=near))
 
     def test_empty_objectness_persists_zero_rows_without_collision_or_nms(self):
         with tempfile.TemporaryDirectory() as directory:

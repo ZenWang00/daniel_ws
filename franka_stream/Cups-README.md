@@ -252,6 +252,10 @@ X、Y、Z 到 pre-grasp，再调整姿态、接近并闭合夹爪。A 在忙碌�
 终端打印合并前后数量；`events.jsonl` 记录阶段数量、最终选点编号及各阶段耗时。
 筛选只限制关键点候选，原始 RGB-D、标定、完整 mask 几何及 GraspNet 环境碰撞上下文保留。
 
+GraspNet 生成抓姿时只使用离目标可见表面 3 cm 以内的点（`grasp_selection.py` 的
+`GENERATION_CONTEXT_M`），使种子集中在目标上；碰撞检查仍使用目标四周 15 cm 的完整点云。
+`inference.json` 的 `counts.generation_points` 和 `input.npz` 的 `near_target` 记录实际使用的点。
+
 每次 GraspNet 请求另存到 `grasp-diagnostics/attempt-0001/`，无可行抓姿重试和 B 重新计算依次生成
 `attempt-0002/` 等独立目录，不覆盖前次记录。`--check` 使用 `check-0001/`。
 这些编号表示推理次数；顶层 `attempt-1.json` 等只在成功安装一组固定抓姿后生成。
@@ -260,7 +264,7 @@ X、Y、Z 到 pre-grasp，再调整姿态、接近并闭合夹爪。A 在忙碌�
 
 | 文件 | 内容 |
 |---|---|
-| `input.json`、`input.npz` | 帧号/时间/摘要、对象 ID、工作区和标定摘要；实际同帧 RGB-D、内外参、物体 mask、关键点及输入点云。 |
+| `input.json`、`input.npz` | 帧号/时间/摘要、对象 ID、工作区和标定摘要；实际同帧 RGB-D、内外参、物体 mask、关键点、输入点云及用于生成抓姿的点标记 `near_target`。 |
 | `inference.json`、`inference.npz` | 实际采样点云、网络种子与物体判断、解码抓姿、碰撞筛除、NMS 去重及最终抓姿；各阶段数量和编号对应关系。 |
 | `selection.json` | 每个物体在各阶段的匹配数量；候选投影、mask 归属、深度误差和拒绝原因；按关键点距离排序、实际验证顺序、宽度/IK 拒绝原文、间距检查及最终选择。 |
 | `grasp_candidates.png` | 最终 GraspNet 种子投影；`G` 编号对应最终抓姿数组行号，灰色表示未匹配目标物体，不是 DINO 关键点编号。 |
@@ -282,6 +286,8 @@ X、Y、Z 到 pre-grasp，再调整姿态、接近并闭合夹爪。A 在忙碌�
 控制核心保留原方程、7 cm pre-grasp 偏移、5 cm A 门控、5 mm/3° 到位容差；
 抓取入口的手柄推进参数使用上方说明的低速默认值。
 FR3 校验检查实际工具变换、工作空间及两端 IK；它不宣称证明整个机械臂运动路径无碰撞。
+每个候选同时检查绕接近方向翻转 180° 的等价抓姿，取第 7 关节离限位更远的一个；不另设关节余量门限。
+结果中的 `half_turn`、`joint7_margin_rad`、`other_joint7_margin_rad` 记录采用哪一个及两者余量。
 单 D405 版本保留 SAM/DINO/Cutie，缺少原双视角的遮挡恢复能力；丢失的点隐藏，固定候选仍保留。
 
 本地测试与 station 硬件测试分开记录，见 [验证记录](../docker/CUPS-VALIDATION.md)。

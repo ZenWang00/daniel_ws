@@ -24,17 +24,24 @@ PARAMETERS = dict(num_points=20000, input_feature_dim=0, num_view=300,
                   checkpoint_sha256=CHECKPOINT_SHA256, source_commit=SOURCE_COMMIT)
 
 
-def sample_cloud(cloud):
+def sample_cloud(cloud, near_target=None):
+    """Sample the network input, from the marked points only when a mask is given."""
     cloud = np.asarray(cloud, dtype=np.float32)
     if (cloud.ndim != 2 or cloud.shape[1] != 3 or not len(cloud)
             or not np.isfinite(cloud).all() or np.any(cloud[:, 2] <= 0)):
         raise ValueError("GraspNet input must be finite nonempty Nx3 optical points with positive Z, in metres")
+    source = cloud
+    if near_target is not None:
+        near_target = np.asarray(near_target)
+        if near_target.dtype != bool or near_target.shape != (len(cloud),) or not near_target.any():
+            raise ValueError("GraspNet needs one boolean per cloud point and at least one point near the target")
+        source = cloud[near_target]
     count = PARAMETERS["num_points"]
-    if len(cloud) >= count:
-        indices = np.random.choice(len(cloud), count, replace=False)
+    if len(source) >= count:
+        indices = np.random.choice(len(source), count, replace=False)
     else:
-        indices = np.r_[np.arange(len(cloud)), np.random.choice(len(cloud), count-len(cloud), replace=True)]
-    return np.ascontiguousarray(cloud[indices]), cloud
+        indices = np.r_[np.arange(len(source)), np.random.choice(len(source), count-len(source), replace=True)]
+    return np.ascontiguousarray(source[indices]), cloud
 
 
 class GraspWorker:
@@ -145,11 +152,14 @@ class GraspWorker:
         net.load_state_dict(state["model_state_dict"])
         self.net = net.eval()
 
-    def detect(self, cloud, diagnostics=None):
-        sampled, original = sample_cloud(cloud)
+    def detect(self, cloud, diagnostics=None, near_target=None):
+        """Propose grasps near the target; reject collisions against the whole cloud."""
+        sampled, original = sample_cloud(cloud, near_target)
         self._record_stage(diagnostics, 'sampling', sampled_cloud=sampled)
         if diagnostics is not None:
-            diagnostics['counts'].update(input_points=len(original), sampled_points=len(sampled))
+            diagnostics['counts'].update(
+                input_points=len(original), sampled_points=len(sampled),
+                generation_points=len(original) if near_target is None else int(np.count_nonzero(near_target)))
         self._load()
         with self.torch.inference_mode():
             endpoints = self.net({"point_clouds": self.torch.from_numpy(sampled[None]).to("cuda")})
@@ -207,12 +217,13 @@ class GraspWorker:
     def __call__(self, op, payload, arrays):
         if op == "detect":
             summary = None
+            near_target = arrays.get('near_target')
             if self.session is None:
-                rows = self.detect(arrays['cloud'])
+                rows = self.detect(arrays['cloud'], near_target=near_target)
             else:
                 directory, diagnostics = self._begin_diagnostics(payload, arrays)
                 try:
-                    rows = self.detect(arrays['cloud'], diagnostics)
+                    rows = self.detect(arrays['cloud'], diagnostics, near_target)
                     diagnostics['status'] = 'complete'
                 except Exception as error:
                     diagnostics.update(status='failed', error=f'{type(error).__name__}: {error}')

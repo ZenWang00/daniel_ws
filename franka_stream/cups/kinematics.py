@@ -190,11 +190,36 @@ class Validator:
             result["distance_m"] = float(np.linalg.norm(center - np.asarray(keypoint)))
         return result
 
+    def _joint7_margin(self, report):
+        """Smallest distance of joint 7 to its limits over the two checked poses."""
+        index = self._arm_indices[6]
+        lower, upper = self.model.lowerPositionLimit[index], self.model.upperPositionLimit[index]
+        angles = [report[label]["q"][6] for label in ("pregrasp", "closure")]
+        return float(min(min(q-lower, upper-q) for q in angles))
+
     def __call__(self, center_base, rotation_base, width_m, depth_m):
-        from .grasp_selection import InvalidGraspError
-        try:
-            pre, close = self.grasp_poses(center_base, rotation_base, depth_m)
-            report = self.validate(width_m, pre, close)
-            return dict(pregrasp_pose_world=pre.tolist(), close_pose_world=close.tolist(), validation=report)
-        except InvalidGrasp as exc:
-            raise InvalidGraspError(str(exc)) from exc
+        """Check the grasp and its half turn; keep the one with more joint 7 travel left.
+
+        Exchanging the two identical fingers is the same grasp. It moves joint 7 by
+        half a turn and leaves the other joints alone, so whenever one version sits
+        near a joint 7 limit the other sits near the middle of its range.
+        """
+        from .grasp_selection import HALF_TURN, InvalidGraspError
+        options, errors = [], []
+        for half_turn in (False, True):
+            rotation = np.asarray(rotation_base) @ HALF_TURN if half_turn else rotation_base
+            try:
+                pre, close = self.grasp_poses(center_base, rotation, depth_m)
+                report = self.validate(width_m, pre, close)
+            except InvalidGrasp as exc:
+                errors.append(exc)
+                continue
+            options.append(dict(pregrasp_pose_world=pre.tolist(), close_pose_world=close.tolist(),
+                                half_turn=half_turn, validation=dict(report, joint7_margin_rad=self._joint7_margin(report))))
+        if not options:
+            reasons = list(dict.fromkeys(map(str, errors)))
+            raise InvalidGraspError("; half turn: ".join(reasons)) from errors[0]
+        best = max(options, key=lambda option: option["validation"]["joint7_margin_rad"])
+        best["validation"]["other_joint7_margin_rad"] = next(
+            (option["validation"]["joint7_margin_rad"] for option in options if option is not best), None)
+        return best

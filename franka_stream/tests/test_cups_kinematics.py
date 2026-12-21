@@ -83,3 +83,43 @@ def test_pinned_model_refuses_inconsistent_actual_pose_and_unreachable_grasp(rea
     with pytest.raises(InvalidGrasp,match="workspace"): v.validate(.03,outside,outside)
     unreachable = snapshot["pose"].copy(); unreachable[:3]=[.9,.9,1.9]
     with pytest.raises(InvalidGrasp,match="IK"): v.validate(.03,unreachable,unreachable)
+
+
+def graspnet_row_at(v, q):
+    """GraspNet center and rotation whose closing pose is the Hand TCP at joints q."""
+    full = v.q.copy(); full[v._arm_indices] = q
+    v.pin.framesForwardKinematics(v.model, v.data, full)
+    tcp = v.data.oMf[v._frame_ids["fr3_hand_tcp"]].homogeneous
+    rotation = np.column_stack((tcp[:3,2], tcp[:3,1], -tcp[:3,0]))
+    return tcp[:3,3]-.02*rotation[:,0], rotation
+
+
+@pytest.mark.parametrize("joint7,half_turn,expected", [(3.02,True,3.02-np.pi), (-3.02,True,np.pi-3.02), (.7,False,.7)])
+def test_half_turn_keeps_joint_seven_away_from_its_limits(real_model,joint7,half_turn,expected):
+    path,snapshot = real_model
+    v = Validator(snapshot, [-1,-1,-.5], [1,1,2], path)
+    goal = np.array(snapshot["q"], float); goal[6] = joint7
+    center,rotation = graspnet_row_at(v, goal)
+    result = v(center, rotation, .03, .02)
+    report = result["validation"]
+    assert result["half_turn"] is half_turn
+    assert report["closure"]["q"][6] == pytest.approx(expected, abs=.06)
+    # The arm is redundant, so the other joints may settle slightly differently.
+    np.testing.assert_allclose(report["closure"]["q"][:6], goal[:6], atol=.1)
+    assert report["joint7_margin_rad"] > 1.4
+    other = report["other_joint7_margin_rad"]
+    assert other is None or other <= report["joint7_margin_rad"]
+    # Same fingertip centre and approach; only the jaw axis may be reversed.
+    tcp = matrix(result["close_pose_world"]) @ np.linalg.inv(v.f_t_ee) @ v.f_t_tcp
+    np.testing.assert_allclose(tcp[:3,3], center+.02*rotation[:,0], atol=1e-9)
+    np.testing.assert_allclose(tcp[:3,2], rotation[:,0], atol=1e-9)
+    np.testing.assert_allclose(tcp[:3,1], (-1 if half_turn else 1)*rotation[:,1], atol=1e-9)
+
+
+def test_half_turn_does_not_rescue_an_unreachable_or_outside_grasp(real_model):
+    from cups.grasp_selection import InvalidGraspError
+    path,snapshot = real_model
+    v = Validator(snapshot, [-1,-1,-.5], [1,1,2], path)
+    with pytest.raises(InvalidGraspError,match="workspace"): v([3.,0,.3],np.eye(3),.03,.02)
+    with pytest.raises(InvalidGraspError,match="IK"): v([.9,.9,1.8],np.eye(3),.03,.02)
+    with pytest.raises(InvalidGraspError,match="width"): v([.4,0,.3],np.eye(3),.09,.02)

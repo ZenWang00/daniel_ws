@@ -9,8 +9,13 @@ import numpy as np
 
 
 CUP_CONTEXT_M = .15
+# GraspNet proposes grasps only from points this close to a target surface; its
+# collision filter still sees the whole context cloud.
+GENERATION_CONTEXT_M = .03
 WORKSPACE_CONTEXT_M = .10
 PREGRASP_DISTANCE_M = .07
+# About the approach axis: the same two-finger grasp with the jaws exchanged.
+HALF_TURN = np.diag([1., -1., -1.])
 
 
 class InvalidGraspError(ValueError):
@@ -158,12 +163,26 @@ def build_cloud(arrays, masks, bounds_min, bounds_max):
                        context_bounds_per_cup=boxes, context_point_count=len(cloud))
 
 
+def near_target_points(cloud, arrays, masks):
+    """Mark the cloud points within GENERATION_CONTEXT_M of any target's surface."""
+    from scipy.spatial import cKDTree
+    depth, k, _, masks = _inputs(arrays, masks)
+    surface = np.zeros(len(cloud), dtype=bool)
+    for mask in masks:
+        surface |= on_visible_cup(cloud, k, depth, mask)
+    if not surface.any():
+        raise NoFeasibleGraspError("No unambiguous measured target surface in the point cloud")
+    distances, _ = cKDTree(cloud[surface]).query(cloud, distance_upper_bound=GENERATION_CONTEXT_M)
+    return np.isfinite(distances)
+
+
 def select_grasps(rows, arrays, masks, ids, points, validator, object_names=None,
                   min_pregrasp_xy_m=.02, diagnostics=None):
     """Select one feasible grasp per cup, retaining original IDs and source geometry.
 
     validator(center_base, rotation_base, width_m, depth_m) returns a mapping with
-    pregrasp_pose_world and close_pose_world (xyz + xyzw, each length 7). It raises
+    pregrasp_pose_world and close_pose_world (xyz + xyzw, each length 7), and may
+    set half_turn when those poses exchange the two jaws. It raises
     InvalidGraspError only for candidate infeasibility; programming errors propagate.
     """
     if diagnostics is not None:
@@ -248,6 +267,8 @@ def _select_grasps(rows, arrays, masks, ids, points, validator, object_names,
                         if pose.shape != (7,) or not np.isfinite(pose).all() or not np.isclose(np.linalg.norm(pose[3:]), 1., atol=1e-4):
                             raise ValueError("Robot validator returned an invalid pose: " + label)
                         result[label] = pose.tolist()
+                    if result.get("half_turn"):
+                        rotation = rotation @ HALF_TURN
                     result.update(selected_index=index, center_world=centers[index].tolist(),
                                   rotation_world=rotation.tolist(), approach_world=rotation[:, 0].tolist(),
                                   width_m=float(row[1]), depth_m=float(row[3]), score=float(row[0]))
