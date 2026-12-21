@@ -93,7 +93,8 @@ class MaskSelectionTests(unittest.TestCase):
             self.assertEqual(self.call(task), [12, 1, 7])
         context = json.loads(json.loads(api.call_args.args[0].data)["messages"][0]["content"][0]["text"])
         self.assertEqual(context["task"], task)
-        self.assertIn("whole-object masks AND useful part masks", context["instruction"])
+        self.assertIn("exactly ONE mask per physical object", context["instruction"])
+        self.assertNotIn("useful part masks", context["instruction"])
         self.assertNotIn("抓取杯子", context["instruction"])
 
     def test_ids_are_preserved_without_sorting_or_renumbering(self):

@@ -14,6 +14,12 @@ DEFAULT_CONFIG = dict(device="cuda", seed=0, num_candidates_per_mask=8,
                       bounds_min=[-.2, -1., -.2], bounds_max=[1., .8, 1.2])
 
 
+def config_overrides(config):
+    """Values that differ from KEYPOINT_CONFIG_SOURCE, so logs never credit them to it."""
+    return {key: dict(source=DEFAULT_CONFIG.get(key), effective=value)
+            for key, value in config.items() if key not in DEFAULT_CONFIG or value != DEFAULT_CONFIG[key]}
+
+
 def frame_from_request(payload, arrays):
     """Freeze RGB, optical depth and calibration as one named observation."""
     required = ("rgb", "depth", "intrinsic", "T_base_camera")
@@ -128,7 +134,8 @@ class VisionWorker:
                                frame_id=frame["frame_id"], captured_at=frame["captured_at"],
                                frame_sha256=self.initial_digest,
                                selected_mask_ids=list(selected),
-                               parameter_source=KEYPOINT_CONFIG_SOURCE)
+                               parameter_source=KEYPOINT_CONFIG_SOURCE,
+                               parameter_overrides=config_overrides(self.config))
             self.proposed = True
             self.proposal_members = members
             return dict(frame_id=frame["frame_id"], captured_at=frame["captured_at"],

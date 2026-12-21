@@ -377,3 +377,20 @@ def test_carry_forwards_only_new_frame_with_nearest_measured_pose_and_no_a(exper
     assert not calls[1].kwargs
     assert first['gripper'] is None and second['gripper'] is None
     exp.future.assert_not_called()
+
+
+def test_keypoint_height_limit_never_lowers_commanded_pose_limit(experiment, tmp_path):
+    config = experiment.vision_config()
+    assert config['bounds_min'] == [0., -.7, -.03]
+    assert config['bounds_max'] == [.85, .7, .9]
+    assert config['num_candidates_per_mask'] == 24
+    # IK validation, the publish guard and insertion all read this one.
+    assert experiment.bounds_min.tolist() == [0., -.7, .02]
+    for index, value in enumerate((.01, float('nan'), .9)):
+        args = SimpleNamespace(**dict(vars(experiment.args), session=str(tmp_path/str(index)),
+                                      keypoint_min_z=value))
+        if value == .01:
+            assert InsertionExperiment(args).vision_config()['bounds_min'][2] == .01
+        else:
+            with pytest.raises(ValueError, match='Keypoint minimum Z'):
+                InsertionExperiment(args)

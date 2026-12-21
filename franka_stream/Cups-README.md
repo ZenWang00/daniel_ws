@@ -93,12 +93,17 @@ python3 docker/station.py cups --calibration camera_calibration/baselines/d405_f
 
 SAM 先对这份冻结的 RGB-D 分割，再将原图和编号 mask 图册交给 Astra。
 mask 筛选使用 `reasoning_effort=low`，只选择任务可能涉及的已有 mask 编号，不决定最终目标或语义权重。
-相关的整物体和部件 mask 可以同时保留，例如圆柱体整体与侧面；DINO 只在保留的 mask 内采点，
+每个物体只保留一个整体 mask，不再同时保留它的部件（杯口、把手、侧面）。
+若返回的 mask 仍有 90% 以上位于另一个更大的已选 mask 内，采点前按部件去掉并写入日志；
+超过 `max_mask_ratio`、本身不采点的大 mask 不会吸收其他物体。DINO 只在最终的整体 mask 内采点，
 Astra 再选择黑色圆柱体的整物体 mask、一个外表面关键点和语义权重 1。
 杯子、机器人和背景不是本任务的目标；同一圆柱体的部件不能重复算作另一个对象。
-采点使用原三杯任务的有效配置：每个 mask 最多 8 个 DINO 聚类候选，随后用
-2.5 cm 带宽的全局 MeanShift 合并。带宽不是严格的点间最小距离；重叠部件 mask
-可能贡献重复位置，合并后数量由实际几何分布决定，不保证每个物体固定几个候选。
+聚类与原版 ReKep 一致：3 个 DINO 主成分和基座三维坐标分别按 mask 内范围归一化后拼接，
+再做 KMeans；每类取 DINO 主成分最接近类中心的像素。此前只用 DINO 主成分，点不保证在空间上铺开。
+采点使用原三杯任务的有效配置：每个 mask 最多 8 个聚类候选，随后用
+2.5 cm 带宽的全局 MeanShift 合并。带宽不是严格的点间最小距离，
+合并后数量由实际几何分布决定，不保证每个物体固定几个候选。
+采点高度下限在聚类之前生效：低于 `--keypoint-min-z` 或没有有效深度的部位不会有候选点。
 此前迁移误用了通用配置的 5 个候选/6 cm 带宽，现已修正。
 两次 API 调用都只在初始化发生，等待期间预览继续更新；保持场景静止到初始化完成。
 mask 筛选请求超时为 90 秒，completion token 预算为 4096；失败、空结果或无效编号会停止初始化并保存诊断，不回退到全图采点。
@@ -191,8 +196,11 @@ X、Y、Z 到 pre-grasp，再调整姿态、接近并闭合夹爪。A 在忙碌�
 首次启动时尚未执行的“首个操作前张爪”行为保留；B 本身不触发该动作。
 
 默认末端工作区为 base 坐标 `[0,-0.7,0.02]` 至 `[0.85,0.7,0.90]` 米。
-若实验台区域不同，可通过 `--bounds-min X Y Z --bounds-max X Y Z` 显式配置；
-视觉选点与抓姿校验使用同一工作区。
+若实验台区域不同，可通过 `--bounds-min X Y Z --bounds-max X Y Z` 显式配置。
+视觉选点与抓姿校验使用同一水平范围和高度上限，但高度下限分开：
+选点使用 `--keypoint-min-z`（默认 -0.03 m），末端目标与抓姿仍使用 `--bounds-min` 的 Z（默认 0.02 m）。
+当前 mount04 标定下桌面约在 -0.037 m；重新标定后应核对桌面高度，并让该值保持在桌面略上方。
+降低采点下限不修正深度：细黑管中段的候选仍可能带有数厘米误差。
 
 ## 记录和验证范围
 
@@ -224,14 +232,19 @@ X、Y、Z 到 pre-grasp，再调整姿态、接近并闭合夹爪。A 在忙碌�
 失败诊断另存为 `mask_selection_error.json`。
 关键点日志区分三个阶段：
 
-- `raw_keypoints.png`：每个保留 mask 的采点结果，尚未 MeanShift 合并；`R` 编号只用于诊断。
+- `raw_keypoints.png`：每个实际采样 mask 的采点结果，尚未 MeanShift 合并；`R` 编号只用于诊断。
 - `numbered_keypoints.png`：合并后的全部候选，也是提交给 Astra 的编号图。
 - `semantic_prompt.json`、`cup_semantics.json`：Astra 的输入及最终选择；圆柱体只选一个最终跟踪点。
 
 `keypoint_diagnostics.json` 保存合并前后全部候选的像素/基座坐标、来源 mask、
 最终编号到原始候选的对应关系、各阶段数量、有效参数及其基线来源、同帧摘要。
+`selected_mask_ids` 是 VLM 的选择，`sampled_mask_ids` 是去掉部件后实际采样的 mask，
+`dropped_part_masks` 记录被去掉的部件、所属整体 mask 和包含比例；`clustering` 记录聚类方法。
+`parameter_source` 只说明默认参数的来源，入口改过的值及其原值见 `parameter_overrides`。
+报告的 `schema_version` 为 2；版本 1 的 `counts.selected_masks` 与采样 mask 数相同，两者现在分开记录。
 逐 mask 记录总像素、有效深度像素、工作区内像素，以及各坐标轴上下界排除数量；
-各轴可能排除同一像素，不能将这些数量相加。工作区边界没有因采点修正而扩大。
+各轴可能排除同一像素，不能将这些数量相加。`effective_config.bounds_min` 的 Z 是采点下限，
+不是末端下限；`session.json` 同时保存 `bounds_min` 与 `keypoint_min_z_m`。
 两张候选图和这份报告在 Astra 调用前即保存；后段 API 失败、没有可用候选以及
 无需 API 的 `--check` 也能留下采点诊断。`--check` 使用全部 masks，不代表任务筛选结果。
 终端打印合并前后数量；`events.jsonl` 记录阶段数量、最终选点编号及各阶段耗时。

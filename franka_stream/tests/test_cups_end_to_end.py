@@ -163,7 +163,9 @@ class EndToEndTests(unittest.TestCase):
                     return dict(ready=True), {}
                 if op == 'segment':
                     stages.append(op)
-                    self.assertEqual(payload['config']['bounds_min'], args.bounds_min)
+                    # Keypoints may lie lower than any commanded EE pose.
+                    self.assertEqual(payload['config']['bounds_min'], [*args.bounds_min[:2], -.03])
+                    self.assertEqual(experiment.bounds_min.tolist(), args.bounds_min)
                     self.assertEqual(payload['frame_id'], selected_frame[0]['frame_id'])
                     self.assertEqual(payload['captured_at'], selected_frame[0]['captured_at'])
                     for key, value in selected_frame[0]['arrays'].items():
@@ -182,7 +184,10 @@ class EndToEndTests(unittest.TestCase):
                         self.assertEqual(payload[key], segmented[0][key])
                     source = {k: payload[k] for k in ('frame_id', 'captured_at', 'frame_sha256')}
                     diagnostics = dict(source, schema_version=1,
-                        selected_mask_ids=payload['selected_mask_ids'],
+                        selected_mask_ids=payload['selected_mask_ids'], sampled_mask_ids=[1],
+                        clustering=dict(position_components=3),
+                        dropped_part_masks=[dict(mask_id=2, inside_mask_id=1, containment=1., mask_pixels=9)]
+                                           if check else [],
                         effective_config=dict(num_candidates_per_mask=8, min_dist_bt_keypoints=.025),
                         counts=dict(raw_candidates=0 if no_points else 2, merged_candidates=0 if no_points else 1),
                         per_mask=[], raw_candidates=[], final_candidates=[])
@@ -349,6 +354,8 @@ class EndToEndTests(unittest.TestCase):
                     diagnostic_events = [e for e in events if e['event'] == 'keypoint_proposal_diagnostics']
                     self.assertEqual(len(diagnostic_events), 1)  # B does not repeat segmentation/keypoint selection.
                     self.assertEqual(diagnostic_events[0]['counts'], report['counts'])
+                    for key in ('clustering', 'selected_mask_ids', 'sampled_mask_ids', 'dropped_part_masks'):
+                        self.assertEqual(diagnostic_events[0][key], report[key])
                 for detection in detections:
                     destination = Path(directory)/'grasp-diagnostics'/detection['diagnostic_id']
                     record = json.loads((destination/'selection.json').read_text())

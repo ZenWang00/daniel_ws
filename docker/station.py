@@ -440,6 +440,9 @@ def run_cups(args, env):
     insertion_speed = stick_speed if insertion_speed is None else float(insertion_speed)
     if (getattr(args, 'insert', False) or bool(getattr(args, 'task', None))) and (not math.isfinite(insertion_speed) or not 0 < insertion_speed <= .14):
         raise ValueError('--insertion-speed must be in (0, .14] m/s')
+    keypoint_min_z = getattr(args, 'keypoint_min_z', None)
+    if keypoint_min_z is not None and not math.isfinite(keypoint_min_z):
+        raise ValueError('--keypoint-min-z must be a finite height in metres')
     insertion_geometry = getattr(args, 'insertion_geometry', None)
     if insertion_geometry:
         if not (getattr(args, 'insert', False) or bool(getattr(args, 'task', None))):
@@ -507,6 +510,9 @@ def run_cups(args, env):
         for option in ('bounds_min', 'bounds_max'):
             if getattr(args, option, None) is not None:
                 command += ['--' + option.replace('_', '-'), *map(str, getattr(args, option))]
+        if keypoint_min_z is not None:
+            # '=' keeps argparse from reading a negative height as another option.
+            command.append(f'--keypoint-min-z={keypoint_min_z}')
         for flag in ('live', 'check', 'headless'):
             if getattr(args, flag):
                 command.append('--' + flag)
@@ -635,6 +641,8 @@ def main(argv=None):
                    help='Minimum commanded workspace corner in Franka base metres')
     p.add_argument('--bounds-max', type=float, nargs=3, metavar=('X', 'Y', 'Z'),
                    help='Maximum commanded workspace corner in Franka base metres')
+    p.add_argument('--keypoint-min-z', type=float, metavar='M',
+                   help='Lowest base Z for keypoint candidates (default: -0.03 m); does not lower commanded poses')
     p = sub.add_parser('run', help='Run a command or shell in one selected environment')
     p.add_argument('--devices', action='store_true', help='D405 and Xbox for runtime only')
     p.add_argument('--gui', action='store_true', help='Station X11 for runtime only')

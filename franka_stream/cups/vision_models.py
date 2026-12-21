@@ -1,8 +1,9 @@
 """Single D405 adaptation of original SAM/DINOreg4/Cutie cup perception.
 
 Source: master-thesis-workspace@7f1d398, cup_pair_vision_models.py.
-Model algorithms/thresholds are retained; frames are optical-to-base and there
-is one measured view, with no simulation coordinates or side-view recovery.
+Models/thresholds are retained; frames are optical-to-base and there is one
+measured view, with no simulation coordinates or side-view recovery. Keypoint
+clustering follows ReKep: DINO components are joined with 3D position.
 """
 from collections import deque
 import math
@@ -132,8 +133,46 @@ def _cosine_map(grid, references, shape):
     return dots / norm_sq.clamp_min_(1e-12).sqrt_()
 
 
+# A selected mask lying almost entirely inside a larger one is a part of the same
+# object (a rim, a side face), so sampling both would count that region twice.
+PART_CONTAINMENT = .9
+CLUSTERING = dict(
+    method="kmeans_dino_pca_and_base_xyz", feature_components=3, position_components=3,
+    normalization="per_axis_min_max_within_mask", representative="nearest_in_dino_components",
+    source="ReKepLab/ReKep/keypoint_proposal.py:_cluster_features")
+
+
+def _unit_range(values):
+    """Scale each column to [0, 1] so appearance and position weigh alike."""
+    low = values.min(axis=0)
+    return (values - low) / np.maximum(values.max(axis=0) - low, 1e-12)
+
+
+def _whole_object_masks(masks, max_mask_ratio):
+    """Keep one whole mask per object; report every nested part that is dropped.
+
+    A mask too large to be sampled cannot absorb a smaller one, otherwise an
+    object standing on a selected background would lose its only usable mask.
+    """
+    kept, dropped = [], []
+    for mask_id in sorted(masks, key=lambda i: (-int(masks[i].sum()), i)):
+        mask = masks[mask_id]
+        area = int(mask.sum())
+        for whole in kept:
+            if masks[whole].mean() > max_mask_ratio:
+                continue
+            containment = float((mask & masks[whole]).sum() / area)
+            if containment >= PART_CONTAINMENT:
+                dropped.append(dict(mask_id=int(mask_id), inside_mask_id=int(whole),
+                                    containment=containment, mask_pixels=area))
+                break
+        else:
+            kept.append(mask_id)
+    return {i: mask for i, mask in masks.items() if i in kept}, dropped
+
+
 def _propose_points(grid, xyz, masks, config, diagnostics=None):
-    """Original per-mask DINO clustering and global 3D MeanShift selection.
+    """ReKep clustering (DINO + 3D position) per mask, then global 3D MeanShift.
 
     Diagnostics observe each stage without changing candidate ordering or IDs.
     When requested, an empty result is returned for the caller to save before
@@ -164,9 +203,14 @@ def _propose_points(grid, xyz, masks, config, diagnostics=None):
         if len(pixels) > count:
             features = _sample(grid, pixels, mask.shape).cpu().numpy()
             reduced = PCA(n_components=3, svd_solver="randomized", random_state=config["seed"]).fit_transform(features)
-            clusters = KMeans(n_clusters=count, n_init=3, random_state=config["seed"]).fit(reduced)
+            reduced = _unit_range(reduced)
+            # Appearance alone cannot separate one end of a plain tube from the
+            # other; position keeps the clusters spread over the visible object.
+            position = _unit_range(xyz[pixels[:, 0], pixels[:, 1]])
+            clusters = KMeans(n_clusters=count, n_init=3, random_state=config["seed"]).fit(
+                np.hstack([reduced, position]))
             selected = []
-            for i, center in enumerate(clusters.cluster_centers_):
+            for i, center in enumerate(clusters.cluster_centers_[:, :reduced.shape[1]]):
                 members = np.flatnonzero(clusters.labels_ == i)
                 if len(members):
                     selected.append(members[np.linalg.norm(reduced[members] - center, axis=1).argmin()])
@@ -177,12 +221,12 @@ def _propose_points(grid, xyz, masks, config, diagnostics=None):
                                   mask_id=mask_id))
     if diagnostics is not None:
         diagnostics.update(
-            schema_version=1, effective_config=dict(config),
+            schema_version=2, effective_config=dict(config), clustering=dict(CLUSTERING),
             coordinate_frame="franka_base", pixel_convention="row_col_in_full_rgb",
             workspace_count_note="Axis rejection counts overlap; valid depth means finite base XYZ.",
             merge_method="global_3d_mean_shift_nearest_original_proposal",
             bandwidth_note="min_dist_bt_keypoints is MeanShift bandwidth, not a pairwise distance guarantee.",
-            counts=dict(selected_masks=len(masks), raw_candidates=len(proposals),
+            counts=dict(sampled_masks=len(masks), raw_candidates=len(proposals),
                         merged_candidates=0, merge_centers=0,
                         unique_raw_pixels=len({tuple(p["pixel_rc"]) for p in proposals})),
             per_mask=per_mask,
@@ -318,7 +362,7 @@ class VisionModels:
 
     @torch.inference_mode()
     def propose(self, frame, selected_mask_ids):
-        """Generate points only in the task selector's retained SAM masks."""
+        """Generate points in one whole mask per object the task selector retained."""
         if self.first_id != frame["frame_id"] or self.candidates is not None:
             raise ValueError("Propose exactly once after segmentation of the same frame")
         if (not isinstance(selected_mask_ids, list) or not selected_mask_ids
@@ -328,7 +372,9 @@ class VisionModels:
         # Filter the stored masks, not only the sampler input: otherwise a removed
         # background mask could re-enter through pixel membership below.
         keep = set(selected_mask_ids)
-        self.masks = {i: mask for i, mask in self.masks.items() if i in keep}
+        self.masks, dropped = _whole_object_masks(
+            {i: mask for i, mask in self.masks.items() if i in keep}, self.config["max_mask_ratio"])
+        sampled_mask_ids = [int(i) for i in self.masks]
         main = frame["views"][0]
         rgb = np.asarray(main["rgb"])
         self.dino = _load_dino(self.device)
@@ -337,6 +383,10 @@ class VisionModels:
         self.candidates = _propose_points(self.first_grid, world_points(main), self.masks,
                                           self.config, diagnostics)
         diagnostics["execution_device"] = str(self.device)
+        # selected_* is what the VLM kept; sampled_* is what was actually sampled.
+        diagnostics["counts"]["selected_masks"] = len(selected_mask_ids)
+        diagnostics.update(sampled_mask_ids=sampled_mask_ids, dropped_part_masks=dropped,
+                           part_containment_threshold=PART_CONTAINMENT)
         raw_numbered = _annotate(rgb, diagnostics["raw_candidates"], self.masks,
                                  label_field="raw_id", label_prefix="R",
                                  title="Before MeanShift: R = raw candidate ID (not tracking ID)")

@@ -131,7 +131,19 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(diagnostics["selected_mask_ids"], [7, 2])
         self.assertEqual(diagnostics["counts"], dict(raw_candidates=3, merged_candidates=1))
         self.assertEqual(diagnostics["effective_config"], DEFAULT_CONFIG)
+        self.assertEqual(diagnostics["parameter_overrides"], {})
         self.assertIn("raw_numbered_rgb", proposed_images)
+
+    def test_log_separates_baseline_parameters_from_runtime_overrides(self):
+        worker = VisionWorker(Models)
+        payload, arrays = frame()
+        payload["config"] = dict(num_candidates_per_mask=24, min_dist_bt_keypoints=.025, visual_tracking=True)
+        metadata, _ = worker("segment", payload, arrays)
+        source = {key: metadata[key] for key in ("frame_id", "captured_at", "frame_sha256")}
+        diagnostics = worker("propose", dict(source, selected_mask_ids=[2]), {})[0]["keypoint_diagnostics"]
+        self.assertEqual(diagnostics["parameter_overrides"], dict(
+            num_candidates_per_mask=dict(source=8, effective=24),
+            visual_tracking=dict(source=None, effective=True)))
 
     def test_proposal_requires_segmentation_and_initialization_requires_proposal(self):
         worker = VisionWorker(Models)

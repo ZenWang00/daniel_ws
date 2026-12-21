@@ -193,12 +193,23 @@ class CupsLauncherTests(unittest.TestCase):
                 self.assertFalse(commands)
                 prepare.assert_not_called()
 
+    def test_nonfinite_keypoint_height_is_rejected_before_models_or_workers(self):
+        for height in ('nan', 'inf', '-inf'):
+            with self.subTest(height=height), tempfile.TemporaryDirectory() as folder:
+                result, commands, _, prepare, _, error = self.launch(Path(folder), [
+                    f'--keypoint-min-z={height}'])
+                self.assertEqual(result, 2)
+                self.assertIn('--keypoint-min-z', error)
+                self.assertFalse(commands)
+                prepare.assert_not_called()
+
     def test_explicit_live_flag_is_passed_only_to_runtime(self):
         with tempfile.TemporaryDirectory() as folder:
             result, commands, _, _, _, _ = self.launch(Path(folder), [
                 '--live', '--headless', '--bounds-min', '0.1', '-0.5', '0.05',
-                '--bounds-max', '0.7', '0.5', '0.8'])
+                '--bounds-max', '0.7', '0.5', '0.8', '--keypoint-min-z', '-0.025'])
         self.assertEqual(result, 0)
+        self.assertIn('--keypoint-min-z=-0.025', commands[-1])
         self.assertIn('--live', commands[-1])
         self.assertIn('--headless', commands[-1])
         i = commands[-1].index('--bounds-min')

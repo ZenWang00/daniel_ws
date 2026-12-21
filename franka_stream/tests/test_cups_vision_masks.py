@@ -1,5 +1,6 @@
 """CPU regression of real mask filtering and point generation; no model weights."""
 import importlib.util
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -58,35 +59,75 @@ class TaskMaskProposalTests(unittest.TestCase):
         self.sam.assert_called_once()
         self.dino.assert_called_once()
         self.features.assert_called_once()
-        self.assertEqual(set(self.model.masks), {1, 2})
-        self.assertEqual(set(result["mask_members"]), {1, 2})
+        # The handle (2) is part of the cup (1): one whole mask per object.
+        self.assertEqual(set(self.model.masks), {1})
+        self.assertEqual(set(result["mask_members"]), {1})
         self.assertTrue(result["candidates"])
         for point in result["candidates"]:
             rc = tuple(point["pixel_rc"])
-            self.assertIn(point["mask_id"], {1, 2})
+            self.assertEqual(point["mask_id"], 1)
             self.assertTrue(self.masks[point["mask_id"]][rc])
             # All retained points are also inside a rejected background mask.
             self.assertTrue(self.masks[0][rc])
             self.assertIn(point["id"], result["mask_members"][1])
-        # The nested handle remains available rather than becoming a separate object here.
-        self.assertTrue(result["mask_members"][2])
         diagnostics = result["keypoint_diagnostics"]
-        self.assertEqual([r["mask_id"] for r in diagnostics["per_mask"]], [1, 2])
-        self.assertEqual(diagnostics["counts"]["raw_candidates"], 16)
+        self.assertEqual([r["mask_id"] for r in diagnostics["per_mask"]], [1])
+        self.assertEqual(diagnostics["counts"]["raw_candidates"], 8)
+        self.assertEqual(diagnostics["counts"]["selected_masks"], 2)
+        self.assertEqual(diagnostics["counts"]["sampled_masks"], 1)
+        self.assertEqual(diagnostics["sampled_mask_ids"], [1])
+        self.assertEqual(diagnostics["dropped_part_masks"],
+                         [dict(mask_id=2, inside_mask_id=1, containment=1., mask_pixels=210)])
+        self.assertEqual(diagnostics["clustering"]["position_components"], 3)
+        json.loads(json.dumps(diagnostics, allow_nan=False))
         self.assertEqual(diagnostics["counts"]["merged_candidates"], len(result["candidates"]))
         self.assertEqual(diagnostics["effective_config"], self.config)
         self.assertEqual(result["raw_numbered_rgb"].shape[1], self.frame["views"][0]["rgb"].shape[1])
         for point in diagnostics["raw_candidates"]:
             self.assertNotIn("id", point)
-            self.assertIn(point["mask_id"], {1, 2})
+            self.assertEqual(point["mask_id"], 1)
             self.assertTrue(self.masks[point["mask_id"]][tuple(point["pixel_rc"])])
         for final, diagnostic in zip(result["candidates"], diagnostics["final_candidates"]):
             self.assertEqual({k: diagnostic[k] for k in final}, final)
             raw = diagnostics["raw_candidates"][diagnostic["source_raw_id"]]
             self.assertEqual(raw["pixel_rc"], final["pixel_rc"])
             self.assertEqual(raw["world"], final["world"])
-        for i in (1, 2):
-            np.testing.assert_array_equal(self.model.masks[i], self.masks[i])
+        np.testing.assert_array_equal(self.model.masks[1], self.masks[1])
+
+    def test_separate_and_partly_overlapping_objects_are_all_kept(self):
+        shape = (20, 40)
+        cup, tube, rim = [np.zeros(shape, bool) for _ in range(3)]
+        cup[2:18, 2:20] = True
+        rim[2:6, 2:20] = True
+        tube[8:12, 14:38] = True  # Passes in front of the cup, only a quarter overlaps.
+        kept, dropped = self.module._whole_object_masks({9: tube, 4: rim, 5: cup}, .5)
+        self.assertEqual(list(kept), [9, 5])
+        self.assertEqual([(d["mask_id"], d["inside_mask_id"]) for d in dropped], [(4, 5)])
+
+    def test_unsampled_oversized_mask_cannot_remove_the_object_inside_it(self):
+        background, cup = np.ones((20, 20), bool), np.zeros((20, 20), bool)
+        cup[5:12, 5:12] = True
+        kept, dropped = self.module._whole_object_masks({0: background, 3: cup}, .5)
+        self.assertEqual(set(kept), {0, 3})
+        self.assertEqual(dropped, [])
+
+    def test_position_spreads_points_over_an_object_of_uniform_appearance(self):
+        import torch
+        # A plain tube: identical descriptors everywhere, so appearance alone
+        # gives no reason to place a point near either end.
+        rows, cols = np.indices((12, 120))
+        xyz = np.stack([cols*.003, rows*.003, np.full(cols.shape, .5)], axis=-1)
+        config = dict(self.config, min_dist_bt_keypoints=.008, max_mask_ratio=1.)
+        diagnostics = {}
+        self.module._propose_points(torch.ones((1, 8, 2, 9)), xyz, {18: np.ones(cols.shape, bool)},
+                                    config, diagnostics)
+        columns = np.sort([p["pixel_rc"][1] for p in diagnostics["raw_candidates"]])
+        self.assertEqual(len(columns), config["num_candidates_per_mask"])
+        # As in ReKep the representative is chosen by appearance only, so with
+        # identical descriptors its place inside a cluster is arbitrary. Assert
+        # the spread of the clusters, not an even spacing.
+        self.assertGreater(np.ptp(columns), 60)
+        self.assertGreaterEqual(len(set(columns)), 5)
 
     def test_single_mask_keeps_original_id_instead_of_renumbering(self):
         self.model.segment(self.frame)

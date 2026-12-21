@@ -23,6 +23,11 @@ from .semantic import TASK
 
 
 GRASP_RETRY_DELAY_SECONDS = 1.
+# Lowest base Z at which an object pixel may become a keypoint. It only decides
+# what the camera may describe; commanded EE poses keep using --bounds-min.
+# The table lies near -0.037 m with the mount04 calibration, so -0.03 reaches the
+# low end of a lying tube and the lower cup wall. Re-check it after recalibration.
+DEFAULT_KEYPOINT_MIN_Z = -.03
 
 
 def load_api_config(path=None):
@@ -103,6 +108,9 @@ class Experiment:
         self.bounds_max = np.asarray(args.bounds_max, dtype=float)
         if np.any(self.bounds_min >= self.bounds_max):
             raise ValueError('Invalid workspace bounds')
+        self.keypoint_min_z = float(getattr(args, 'keypoint_min_z', DEFAULT_KEYPOINT_MIN_Z))
+        if not np.isfinite(self.keypoint_min_z) or self.keypoint_min_z >= self.bounds_max[2]:
+            raise ValueError('Keypoint minimum Z must be finite and below the workspace top')
 
     def log(self, event, **fields):
         def numeric(value):
@@ -231,6 +239,7 @@ class Experiment:
                     camera=self.camera.manifest, cups_fixed_per_attempt=True,
                     initial_frame=frame_payload(frame), camera_startup=frame['startup_stability'],
                     bounds_min=self.bounds_min.tolist(), bounds_max=self.bounds_max.tolist(),
+                    keypoint_min_z_m=self.keypoint_min_z,
                     urdf_sha256=self.validator.urdf_sha256,
                     expected_model_manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
                     model_sources=model_manifest['sources'], expected_models=model_manifest['models'],
@@ -491,7 +500,9 @@ class Experiment:
                 return
 
     def vision_config(self):
-        return dict(bounds_min=self.bounds_min.tolist(), bounds_max=self.bounds_max.tolist())
+        """Perception limits: the commanded XY workspace with its own lower height."""
+        return dict(bounds_min=[*self.bounds_min[:2].tolist(), self.keypoint_min_z],
+                    bounds_max=self.bounds_max.tolist())
 
     def select_semantics(self, proposal, api_config):
         from .semantic import select_cups
@@ -564,9 +575,15 @@ class Experiment:
                       task_mask_selection_tested=not self.args.check)
         atomic_json(self.directory/'keypoint_diagnostics.json', report)
         counts = diagnostics['counts']
+        dropped = diagnostics.get('dropped_part_masks', [])
         self.log('keypoint_proposal_diagnostics', frame_id=payload['frame_id'],
                  counts=counts, effective_config=diagnostics['effective_config'],
+                 clustering=diagnostics.get('clustering'), selected_mask_ids=mask_ids,
+                 sampled_mask_ids=diagnostics.get('sampled_mask_ids'), dropped_part_masks=dropped,
                  report='keypoint_diagnostics.json')
+        if dropped:
+            print('Part masks not sampled again: ' + ', '.join(
+                f"M{item['mask_id']} inside M{item['inside_mask_id']}" for item in dropped), flush=True)
         print(f"Keypoints: {counts['raw_candidates']} before merge -> "
               f"{counts['merged_candidates']} for Astra; "
               f"diagnostics: {self.directory / 'keypoint_diagnostics.json'}", flush=True)
@@ -818,6 +835,8 @@ def main(argv=None):
                         metavar='MPS', help='Joystick target progression in (0, 0.14] m/s (default: 0.03)')
     parser.add_argument('--bounds-min', nargs=3, type=float, default=[0., -.7, .02])
     parser.add_argument('--bounds-max', nargs=3, type=float, default=[.85, .7, .90])
+    parser.add_argument('--keypoint-min-z', type=float, default=DEFAULT_KEYPOINT_MIN_Z, metavar='M',
+                        help='Lowest base Z for keypoint candidates (default: -0.03); never lowers commanded poses')
     args = parser.parse_args(argv)
     args.headless = args.headless or args.check
     def terminate(signum, frame):

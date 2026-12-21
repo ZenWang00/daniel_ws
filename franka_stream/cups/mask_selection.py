@@ -20,11 +20,14 @@ for the operator's task. Use the original RGB image and the individually numbere
 mask previews together. The task, not a fixed object category, determines relevance.
 Keep ALL potentially useful physical objects, tools, sources and destinations, with
 no fixed object count. Do not choose the final target or rank competing objects.
-Keep relevant whole-object masks AND useful part masks (for example a tool shaft,
-tip, vessel rim or handle); overlapping masks of one object are allowed here and
-will be resolved by later reasoning. Prefer retaining a possibly relevant object
-over silently omitting it. Exclude unrelated background, cabinets, supporting
-surfaces and robot parts unless the task explicitly requires keypoints on them.
+Return exactly ONE mask per physical object: the mask that covers the whole object,
+including attached parts such as a handle, rim or end fitting. Do not add a second
+mask for a part of an object whose whole mask is already selected; keypoints are
+sampled over the whole mask, so a part mask would sample that region twice. If no
+single mask covers an object, select the one mask covering most of it. Prefer
+retaining a possibly relevant object over silently omitting it. Exclude unrelated
+background, cabinets, supporting surfaces and robot parts unless the task explicitly
+requires keypoints on them.
 Select only the supplied mask IDs: do not invent masks, coordinates, keypoints,
 semantic weights or motion commands. Do not judge reachability or grasp quality.
 If a required visible object has no suitable proposed mask, or the visual evidence
