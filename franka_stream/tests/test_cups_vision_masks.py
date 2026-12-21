@@ -241,13 +241,9 @@ class MultiSiteTrackingTests(unittest.TestCase):
         xyz = vision_models.world_points(self.frame["views"][0])
         self.model.candidates = [dict(id=i, pixel_rc=pixel, world=xyz[tuple(pixel)].tolist())
                                  for i, pixel in enumerate(pixels)]
-        self.model.first_grid = torch.ones((1, 8, 6, 6))
-        self.enterContext(patch.object(self.model, "_reference_features",
-                                      side_effect=lambda frame, points: torch.ones((len(points), 8))))
-        self.enterContext(patch.object(vision_models, "_patch_grid",
-                                      return_value=torch.ones((1, 8, 6, 6))))
-        self.enterContext(patch.object(vision_models, "_cosine_map",
-                                      side_effect=lambda grid, refs, shape: torch.ones((len(refs), *shape))))
+        self.grid = torch.randn((1, 32, 6, 6), generator=torch.Generator().manual_seed(917))
+        self.model.first_grid = self.grid
+        self.features = self.enterContext(patch.object(vision_models, "_patch_grid", return_value=self.grid))
 
         class Cutie:
             def __init__(self):
@@ -293,33 +289,103 @@ class MultiSiteTrackingTests(unittest.TestCase):
             self.initialize()
         self.assertFalse(self.cutie.calls)
 
-    def test_single_site_objects_keep_unrestricted_legacy_matching(self):
-        self.model.initialize(self.frame, [3, 9], [0, 2])
-        self.assertEqual(self.model.multi_site_groups, [])
+    def track(self, index=2):
+        return self.model.track(frame_from_request(dict(frame_id=index, captured_at=float(index)), self.arrays))
+
+    def test_global_reacquisition_for_all_tube_rim_and_floor_sites(self):
+        # Five tube roles, six mouth points and one floor point, all distinct.
+        pixels = np.array([[27, 13], [32, 28], [26, 39], [33, 50], [24, 60],
+                           [55, 14], [62, 24], [54, 34], [61, 46], [55, 56], [73, 50], [74, 32]])
+        xyz = self.module.world_points(self.frame["views"][0])
+        self.model.candidates = [dict(id=i, pixel_rc=p.tolist(), world=xyz[tuple(p)].tolist())
+                                 for i, p in enumerate(pixels)]
+        ids = list(range(len(pixels)))
+        self.model.validate_multi_site_geometry = False
+        initial = self.model.initialize(self.frame, [3]*5 + [9]*7, ids)
+        labels = self.cutie.labels.clone()
+        self.cutie.labels = self.torch.zeros_like(labels)
+        self.assertFalse(self.track()["visible"].any())
+
+        # 14 image pixels on this plane = 7 cm in base coordinates. Return
+        # the owned masks at the new location, with the same patch descriptors.
+        self.cutie.labels = self.torch.roll(labels, shifts=14, dims=1)
+        self.features.return_value = self.torch.roll(self.grid, shifts=1, dims=3)
+        moved = self.track(3)
+        self.assertEqual(moved["ids"], ids)
+        self.assertTrue(moved["visible"].all(), moved["visible"])
+        expected = xyz[pixels[:, 0], pixels[:, 1] + 14]
+        np.testing.assert_allclose(moved["raw_points"], expected, atol=1e-6)
+        np.testing.assert_allclose(moved["points"], expected, atol=1e-6)
+        self.assertTrue((np.linalg.norm(moved["points"] - initial["points"], axis=1) > .04).all())
+
+    def test_single_object_single_site_moves_without_averaging_old_position(self):
+        self.model.initialize(self.frame, [3], [0])
         self.arrays["depth"][:] = .7
-        result = self.model.track(frame_from_request(dict(frame_id=2, captured_at=2.), self.arrays))
-        self.assertTrue(np.isfinite(result["raw_points"]).all())
-        np.testing.assert_allclose(result["raw_points"][:, 2], .7, atol=1e-6)
+        result = self.track()
+        np.testing.assert_allclose(result["points"][0], self.module.world_points(
+            self.arrays)[30, 20])
+        np.testing.assert_array_equal(result["raw_points"], result["points"])
 
-    def test_uniform_features_do_not_merge_distinct_sites_and_raw_is_unsmoothed(self):
-        initial = self.initialize()["points"].copy()
-        self.arrays["depth"][:] = .52
-        frame = frame_from_request(dict(frame_id=2, captured_at=2.), self.arrays)
-        result = self.model.track(frame)
-        self.assertTrue(np.isfinite(result["raw_points"]).all())
-        self.assertGreater(np.linalg.norm(result["raw_points"][0] - result["raw_points"][1]), .10)
-        np.testing.assert_allclose(result["raw_points"][:, 2], .52, atol=1e-6)
-        np.testing.assert_allclose(result["points"][:, 2], .51, atol=1e-6)
-        np.testing.assert_allclose(result["points"], (initial + result["raw_points"])/2, atol=1e-6)
-
-    def test_collapsed_geometry_is_invalid_and_cannot_change_tracking_seeds(self):
-        self.assertTrue(self.model.validate_multi_site_geometry)
-        initial = self.initialize()["points"].copy()
-        with patch.object(self.module, "_robust_position", return_value=np.array([0., 0., .5])):
-            result = self.model.track(frame_from_request(dict(frame_id=2, captured_at=2.), self.arrays))
+    def test_single_object_single_site_does_not_use_a_lookalike_outside_owned_mask(self):
+        self.model.initialize(self.frame, [3], [0])
+        maps = self.torch.zeros((1, 84, 84))
+        maps[0, 72, 72] = 1.
+        with patch.object(self.module, "_cosine_map", return_value=maps):
+            result = self.track()
+        self.assertFalse(result["visible"][0])
         self.assertTrue(np.isnan(result["raw_points"]).all())
-        self.assertTrue(np.isnan(result["points"]).all())
-        np.testing.assert_array_equal(self.model.last_sites, initial)
+
+    def test_flat_response_and_separate_equally_good_peaks_remain_unknown(self):
+        self.model.initialize(self.frame, [3, 3], [0, 1])
+        maps = self.torch.zeros((2, 84, 84))
+        maps[0] = .9
+        maps[1, 30, 18], maps[1, 32, 53] = .92, .91
+        with patch.object(self.module, "_cosine_map", return_value=maps):
+            self.assertFalse(self.track()["visible"].any())
+
+    def test_broad_high_cosine_peak_is_distinct_from_its_own_shoulders(self):
+        self.model.initialize(self.frame, [3], [0])
+        rows, cols = np.indices((84, 84))
+        distance = np.hypot(rows - 30, cols - 31)
+        # Simulate a continuous DINO field near a strong material-site match.
+        # Many far pixels on the same slope are within .02 of the best score.
+        scores = self.torch.tensor(.986 - .0004 * distance, dtype=self.torch.float32)[None]
+        with patch.object(self.module, "_cosine_map", return_value=scores):
+            result = self.track()
+        np.testing.assert_allclose(result["points"][0], self.module.world_points(self.arrays)[30, 31])
+
+    def test_equal_perfect_peaks_are_ambiguous_despite_cosine_roundoff(self):
+        self.model.initialize(self.frame, [3], [0])
+        maps = self.torch.zeros((1, 84, 84))
+        maps[0, 30, 18], maps[0, 32, 53] = 1.0000002, .99999988
+        with patch.object(self.module, "_cosine_map", return_value=maps):
+            self.assertFalse(self.track()["visible"].any())
+
+    def test_weakly_separated_remote_high_cosine_modes_are_ambiguous(self):
+        self.model.initialize(self.frame, [3], [0])
+        maps = self.torch.zeros((1, 84, 84))
+        maps[0, 30, 18], maps[0, 32, 53] = .986, .985
+        with patch.object(self.module, "_cosine_map", return_value=maps):
+            self.assertFalse(self.track()["visible"].any())
+
+    def test_colliding_identical_sites_do_not_claim_one_piece_of_evidence(self):
+        self.model.validate_multi_site_geometry = False
+        self.initialize()
+        maps = self.torch.zeros((5, 84, 84))
+        maps[:2, 29, 19] = .96
+        maps[2, 60, 20] = .95
+        # Weak or absent sites must not disqualify the separate observed cup site.
+        with patch.object(self.module, "_cosine_map", return_value=maps):
+            result = self.track()
+        np.testing.assert_array_equal(result["visible"], [False, False, True, False, False])
+
+    def test_depth_hole_at_the_best_match_does_not_substitute_a_different_surface(self):
+        self.model.initialize(self.frame, [3], [0])
+        maps = self.torch.zeros((1, 84, 84))
+        maps[0, 30, 18], maps[0, 30, 52] = .99, .8
+        self.arrays["depth"][30, 18] = 0.
+        with patch.object(self.module, "_cosine_map", return_value=maps):
+            self.assertFalse(self.track()["visible"].any())
 
     def test_geometry_validation_config_defaults_to_legacy_and_accepts_explicit_false(self):
         legacy = self.module.VisionModels(dict(DEFAULT_CONFIG, device="cpu"))
@@ -331,42 +397,15 @@ class MultiSiteTrackingTests(unittest.TestCase):
             self.module.VisionModels(dict(DEFAULT_CONFIG, device="cpu",
                                            validate_multi_site_geometry="false"))
 
-    def test_functional_sites_keep_finite_estimates_and_update_seeds_without_shape_veto(self):
-        self.model.validate_multi_site_geometry = False
-        initial = self.initialize()["points"].copy()
-        fake = [initial[0], initial[1], initial[2], initial[2], initial[2]]
-        with patch.object(self.module, "_robust_position", side_effect=fake):
-            result = self.model.track(frame_from_request(dict(frame_id=2, captured_at=2.), self.arrays))
-        np.testing.assert_array_equal(result["raw_points"], fake)
-        np.testing.assert_allclose(result["points"], (initial + fake) / 2.)
-        np.testing.assert_array_equal(self.model.last_sites, fake)
-        self.assertEqual(result["ids"], [0, 1, 2, 3, 4])
-        self.assertEqual(result["masks"].shape, (5, 84, 84))
-
-    def test_disabling_shape_veto_keeps_local_search_and_mask_membership(self):
-        self.model.validate_multi_site_geometry = False
+    def test_optional_rigid_shape_check_only_rejects_the_distorted_group(self):
         self.initialize()
-        self.arrays["depth"][:] = .7
-        result = self.model.track(frame_from_request(dict(frame_id=2, captured_at=2.), self.arrays))
-        self.assertTrue(np.isnan(result["raw_points"]).all())
-        np.testing.assert_array_equal(result["masks"][0], self.cutie.labels.cpu().numpy() == 1)
-        np.testing.assert_array_equal(result["masks"][2], self.cutie.labels.cpu().numpy() == 2)
-
-    def test_distorted_rim_is_rejected_without_discarding_visible_tube_sites(self):
-        initial = self.initialize()['points'].copy()
-        fake = [initial[0], initial[1], initial[2], initial[2], initial[2]]
-        with patch.object(self.module, '_robust_position', side_effect=fake):
-            result = self.model.track(frame_from_request(dict(frame_id=2, captured_at=2.), self.arrays))
-        np.testing.assert_array_equal(result['raw_points'][:2], initial[:2])
-        self.assertTrue(np.isnan(result['raw_points'][2:]).all())
-        self.assertTrue(np.isnan(result['points'][2:]).all())
-        np.testing.assert_array_equal(self.model.last_sites[2:], initial[2:])
-
-    def test_out_of_local_range_cannot_reappear_at_unrelated_surface(self):
-        self.initialize()
-        self.arrays["depth"][:] = .7
-        result = self.model.track(frame_from_request(dict(frame_id=2, captured_at=2.), self.arrays))
-        self.assertTrue(np.isnan(result["raw_points"]).all())
+        maps = self.torch.zeros((5, 84, 84))
+        for i, (row, col) in enumerate([(30, 20), (30, 45), (60, 20), (60, 45), (65, 15)]):
+            maps[i, row, col] = 1.
+        with patch.object(self.module, "_cosine_map", side_effect=lambda *args: maps.clone()):
+            np.testing.assert_array_equal(self.track()["visible"], [True, True, False, False, False])
+            self.model.validate_multi_site_geometry = False
+            self.assertTrue(self.track(3)["visible"].all())
 
 
 if __name__ == "__main__":
