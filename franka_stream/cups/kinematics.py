@@ -12,6 +12,11 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 
+# Observed on the real robot: for every grasp, the hand ends about this far too
+# deep along the approach. The closing pose stops short by it; the pregrasp stays.
+CLOSE_BACKOFF_M = .03
+
+
 class InvalidGrasp(ValueError):
     pass
 
@@ -38,18 +43,21 @@ def vector(transform):
     return np.r_[transform[:3, 3], Rotation.from_matrix(transform[:3, :3]).as_quat()]
 
 
-def hand_grasp_poses(center, rotation, depth, flange_to_tcp, flange_to_ee, pregrasp_distance=.07):
+def hand_grasp_poses(center, rotation, depth, flange_to_tcp, flange_to_ee, pregrasp_distance=.07,
+                     close_backoff=CLOSE_BACKOFF_M):
     center, rotation = np.asarray(center, dtype=float), np.asarray(rotation, dtype=float)
     if (center.shape != (3,) or rotation.shape != (3, 3)
-            or not np.isfinite([depth, pregrasp_distance]).all() or depth <= 0 or pregrasp_distance <= 0):
-        raise InvalidGrasp("Invalid GraspNet center, rotation, depth or pregrasp distance")
+            or not np.isfinite([depth, pregrasp_distance]).all() or depth <= 0
+            or not 0 <= close_backoff < pregrasp_distance):
+        raise InvalidGrasp("Invalid GraspNet center, rotation, depth, pregrasp distance or close backoff")
     desired_tcp = np.eye(4)
     desired_tcp[:3, :3] = np.column_stack((-rotation[:, 2], rotation[:, 1], rotation[:, 0]))
-    desired_tcp[:3, 3] = center + depth * rotation[:, 0]
+    grasp_tcp = center + depth * rotation[:, 0]
+    desired_tcp[:3, 3] = grasp_tcp - close_backoff * rotation[:, 0]
     desired_tcp = matrix(desired_tcp)
     tcp_to_ee = np.linalg.inv(matrix(flange_to_tcp)) @ matrix(flange_to_ee)
     close = desired_tcp @ tcp_to_ee
-    desired_tcp[:3, 3] -= pregrasp_distance * rotation[:, 0]
+    desired_tcp[:3, 3] = grasp_tcp - pregrasp_distance * rotation[:, 0]
     return vector(desired_tcp @ tcp_to_ee), vector(close)
 
 
@@ -173,7 +181,8 @@ class Validator:
         _, close_report = self._solve(close, q)
         return {"pregrasp": pre_report, "closure": close_report, "franka_open_gap_m": self.opening,
                 "F_T_EE": self.f_t_ee.tolist(), "F_T_TCP": self.f_t_tcp.tolist(),
-                "urdf_sha256": self.urdf_sha256, "fk_crosscheck": self.fk_errors}
+                "urdf_sha256": self.urdf_sha256, "fk_crosscheck": self.fk_errors,
+                "close_backoff_m": CLOSE_BACKOFF_M}
 
     def candidate(self, row, keypoint=None):
         """Validate one base-frame GraspNet row; caller retains the original ranking."""

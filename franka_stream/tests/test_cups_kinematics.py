@@ -7,7 +7,7 @@ import pytest
 from scipy.spatial.transform import Rotation
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cups.kinematics import hand_grasp_poses, matrix, vector, Validator, InvalidGrasp
+from cups.kinematics import CLOSE_BACKOFF_M, hand_grasp_poses, matrix, vector, Validator, InvalidGrasp
 
 
 def test_graspnet_axes_and_actual_tool_transform_map_fingertip_center():
@@ -18,11 +18,13 @@ def test_graspnet_axes_and_actual_tool_transform_map_fingertip_center():
     pre, close = hand_grasp_poses(center,rotation,.02,ftcp,ftee)
     close_tcp = matrix(close) @ np.linalg.inv(ftee) @ ftcp
     pre_tcp = matrix(pre) @ np.linalg.inv(ftee) @ ftcp
-    np.testing.assert_allclose(close_tcp[:3,3],center+.02*rotation[:,0],atol=1e-13)
+    # The pregrasp keeps its 7 cm; the closing pose stops 3 cm short of the 2 cm depth.
+    np.testing.assert_allclose(close_tcp[:3,3],center+(.02-.03)*rotation[:,0],atol=1e-13)
+    np.testing.assert_allclose(pre_tcp[:3,3],center+(.02-.07)*rotation[:,0],atol=1e-13)
     np.testing.assert_allclose(close_tcp[:3,2],rotation[:,0],atol=1e-13)
     np.testing.assert_allclose(close_tcp[:3,1],rotation[:,1],atol=1e-13)
     np.testing.assert_allclose(close_tcp[:3,0],-rotation[:,2],atol=1e-13)
-    np.testing.assert_allclose(close_tcp[:3,3]-pre_tcp[:3,3],.07*rotation[:,0],atol=1e-13)
+    np.testing.assert_allclose(close_tcp[:3,3]-pre_tcp[:3,3],.04*rotation[:,0],atol=1e-13)
 
 
 @pytest.mark.parametrize("depth,rotation", [(0,np.eye(3)),(.02,np.zeros((3,3))),(.02,np.diag([-1,1,1]))])
@@ -91,7 +93,7 @@ def graspnet_row_at(v, q):
     v.pin.framesForwardKinematics(v.model, v.data, full)
     tcp = v.data.oMf[v._frame_ids["fr3_hand_tcp"]].homogeneous
     rotation = np.column_stack((tcp[:3,2], tcp[:3,1], -tcp[:3,0]))
-    return tcp[:3,3]-.02*rotation[:,0], rotation
+    return tcp[:3,3]+(CLOSE_BACKOFF_M-.02)*rotation[:,0], rotation
 
 
 @pytest.mark.parametrize("joint7,half_turn,expected", [(3.02,True,3.02-np.pi), (-3.02,True,np.pi-3.02), (.7,False,.7)])
@@ -111,7 +113,7 @@ def test_half_turn_keeps_joint_seven_away_from_its_limits(real_model,joint7,half
     assert other is None or other <= report["joint7_margin_rad"]
     # Same fingertip centre and approach; only the jaw axis may be reversed.
     tcp = matrix(result["close_pose_world"]) @ np.linalg.inv(v.f_t_ee) @ v.f_t_tcp
-    np.testing.assert_allclose(tcp[:3,3], center+.02*rotation[:,0], atol=1e-9)
+    np.testing.assert_allclose(tcp[:3,3], center+(.02-CLOSE_BACKOFF_M)*rotation[:,0], atol=1e-9)
     np.testing.assert_allclose(tcp[:3,2], rotation[:,0], atol=1e-9)
     np.testing.assert_allclose(tcp[:3,1], (-1 if half_turn else 1)*rotation[:,1], atol=1e-9)
 
