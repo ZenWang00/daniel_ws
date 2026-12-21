@@ -1,11 +1,9 @@
 """Single D405 adaptation of original SAM/DINOreg4/Cutie cup perception.
 
 Source: master-thesis-workspace@7f1d398, cup_pair_vision_models.py.
-Models/thresholds are retained; frames are optical-to-base and there is one
-measured view, with no simulation coordinates or side-view recovery. Keypoint
-clustering follows ReKep: DINO components are joined with 3D position.
+DINO and Cutie track selected sites in one measured optical-to-base view.
+Keypoint clustering joins DINO components with 3D position as in ReKep.
 """
-from collections import deque
 import math
 import os
 from pathlib import Path
@@ -20,6 +18,7 @@ from sklearn.decomposition import PCA
 
 MODEL_DIR = Path(os.getenv("DANIEL_CUP_MODEL_DIR", "/opt/daniel/models"))
 SOURCE_DIR = Path(os.getenv("DANIEL_CUP_SOURCE_DIR", "/opt/daniel/cup-sources"))
+DINO_PATCH_SIZE = 14
 
 
 def _path(variable, default):
@@ -36,12 +35,17 @@ def _rgb_tensor(rgb, device):
     return torch.tensor(np.asarray(rgb), device=device).permute(2, 0, 1).float().div_(255.)
 
 
-def world_points(view):
+def world_points(view, pixels=None):
     """Measured color-optical metre depth transformed into robot base."""
     depth = np.asarray(view["depth"], dtype=np.float32)
     k = np.asarray(view["intrinsic"])
     pose = np.asarray(view["T_base_camera"], dtype=np.float32)
-    rows, cols = np.indices(depth.shape, dtype=np.float32)
+    if pixels is None:
+        rows, cols = np.indices(depth.shape, dtype=np.float32)
+    else:
+        rows, cols = pixels.T
+        depth = depth[rows, cols]
+        rows, cols = rows.astype(np.float32), cols.astype(np.float32)
     valid = np.isfinite(depth) & (depth > 0)
     z = np.where(valid, depth, 0)
     camera = np.stack(((cols-k[0, 2])*z/k[0, 0],
@@ -91,12 +95,13 @@ def _load_cutie(device):
 def _patch_grid(net, view, device):
     image = _rgb_tensor(view["rgb"], device).unsqueeze(0)
     h, w = image.shape[-2:]
-    size = (h // 14 * 14, w // 14 * 14)
+    patch = DINO_PATCH_SIZE
+    size = (h // patch * patch, w // patch * patch)
     image = F.interpolate(image, size=size, mode="bilinear", align_corners=False, antialias=True)
     mean = image.new_tensor([0.485, 0.456, 0.406])[:, None, None]
     std = image.new_tensor([0.229, 0.224, 0.225])[:, None, None]
     tokens = net.forward_features((image - mean) / std)["x_norm_patchtokens"]
-    return tokens.transpose(1, 2).reshape(1, -1, size[0] // 14, size[1] // 14).float()
+    return tokens.transpose(1, 2).reshape(1, -1, size[0] // patch, size[1] // patch).float()
 
 
 def _sample(grid, pixels, shape):
@@ -301,13 +306,48 @@ def _annotate(rgb, points, masks, label_field="id", label_prefix="", title=None)
     return np.asarray(out)
 
 
-def _robust_position(xyz):
-    if not len(xyz):
-        return None
-    distances = np.linalg.norm(xyz - np.median(xyz, axis=0), axis=1)
-    keep = distances <= max(2 * np.median(distances), 1e-6)
-    return xyz[keep].mean(0) if np.any(keep) else None
+# DINO descriptors are interpolated from 14-pixel patches. Nearby responses
+# describe one appearance peak; a comparable peak at a separate site is ambiguous.
+MIN_TRACK_COSINE = .6
+# For unit descriptors, 1 - cosine is half their squared Euclidean distance.
+MAX_DISTANCE_RATIO = .8
 
+
+def _global_site_pixels(similarity, labels, site_labels):
+    """Select a distinct appearance peak in each site's current full-view object mask."""
+    device = similarity.device
+    owners = torch.as_tensor(site_labels, device=device)[:, None, None]
+    owned = torch.as_tensor(labels, device=device) == owners
+    similarity.masked_fill_(~owned | ~torch.isfinite(similarity), -torch.inf)
+    _, height, width = similarity.shape
+    scores, flat = similarity.flatten(1).max(dim=1)
+    rows, cols = flat // width, flat % width
+    # A broad maximum has high-scoring shoulders even when it has no rival.
+    # Compare spatially separate local peaks at half a DINO patch resolution.
+    cell = DINO_PATCH_SIZE // 2
+    tiled = F.max_pool2d(similarity, cell, stride=cell, ceil_mode=True)
+    maxima = tiled == F.max_pool2d(tiled, 3, stride=1, padding=1)
+    tile_y = torch.arange(tiled.shape[1], device=device)
+    tile_x = torch.arange(tiled.shape[2], device=device)
+    near_y = (tile_y - (rows // cell)[:, None]).abs() <= 1
+    near_x = (tile_x - (cols // cell)[:, None]).abs() <= 1
+    distinct = maxima & ~(near_y[:, :, None] & near_x[:, None, :])
+    alternatives = tiled.masked_fill(~distinct, -torch.inf).flatten(1).amax(dim=1)
+
+    # A pixel that fits another selected part of this object equally well
+    # cannot identify this part. This also handles a single surviving feature
+    # attracting several invisible tube or rim sites.
+    at_peaks = similarity[:, rows, cols]
+    same_owner = owners[:, 0, 0]
+    peers = same_owner[:, None] == same_owner[None, :]
+    peers.fill_diagonal_(False)
+    competing = at_peaks.masked_fill(~peers, -torch.inf).amax(dim=0)
+    alternative = torch.maximum(alternatives, competing)
+    distance = (1 - scores).clamp_min(0)
+    other_distance = (1 - alternative).clamp_min(0)
+    roundoff = 8 * torch.finfo(similarity.dtype).eps
+    unique = (scores >= MIN_TRACK_COSINE) & (distance + roundoff < MAX_DISTANCE_RATIO * other_distance)
+    return torch.stack([rows, cols], dim=1).cpu().numpy(), unique.cpu().numpy()
 
 
 class VisionModels:
@@ -415,7 +455,6 @@ class VisionModels:
             raise ValueError("D405 tracking requires exactly one measured view")
         if not ids or len(set(ids)) != len(ids) or any(i < 0 or i >= len(self.candidates) for i in ids):
             raise ValueError("Select distinct proposed cup keypoint IDs")
-        self.single_mask = False
         mask_ids = list(mask_ids)
         if len(mask_ids) != len(ids) or any(i not in self.masks for i in mask_ids):
             raise ValueError("Each keypoint requires an existing owned SAM mask")
@@ -432,15 +471,13 @@ class VisionModels:
             raise ValueError("Each keypoint must lie unambiguously on its selected cup mask")
         points = np.array([p["world"] for p in selected], dtype=np.float32)
         self.ids = list(ids)
-        self.raw_points = points.copy()
-        self.last_sites = points.copy()
         self.multi_site_groups = [np.flatnonzero(self.site_labels == label)
                                   for label in self.object_labels
                                   if np.count_nonzero(self.site_labels == label) > 1]
         self.initial_site_distances = np.linalg.norm(points[:, None] - points[None, :], axis=-1)
         if self.visual_tracking:
-            self.refs = self._reference_features(frame, points)
-            self.history = [deque([p.copy()], maxlen=10) for p in points]
+            pixels = np.array([p["pixel_rc"] for p in selected])
+            self.refs = _sample(self.first_grid, pixels, labels.shape)
             del self.first_grid
         self.cutie = _load_cutie(self.device)
         self.cutie.step(_rgb_tensor(frame["views"][0]["rgb"], self.device),
@@ -449,104 +486,44 @@ class VisionModels:
         self.masks.clear()
         return self._result(frame, points, labels)
 
-    def _reference_features(self, frame, points):
-        sums = self.first_grid.new_zeros((len(points), self.first_grid.shape[1]))
-        counts = np.zeros(len(points), dtype=int)
-        for n, view in enumerate(frame["views"]):
-            grid = self.first_grid if n == 0 else _patch_grid(self.dino, view, self.device)
-            xyz = world_points(view)
-            for i, point in enumerate(points):
-                pixels = np.argwhere(np.linalg.norm(xyz - point, axis=-1) <= .02)
-                if len(pixels):
-                    sums[i] += _sample(grid, pixels, xyz.shape[:2]).sum(0)
-                    counts[i] += len(pixels)
-        if not all(counts):
-            raise ValueError("A selected keypoint has no valid RGB-D samples within 2 cm")
-        return sums / sums.new_tensor(counts)[:, None]
-
     def _result(self, frame, points, labels):
         depth = frame["views"][0]["depth"]
         masks = (labels == self.site_labels[:, None, None]) & (np.isfinite(depth) & (depth > 0))
-        result = dict(frame_id=frame["frame_id"], captured_at=frame["captured_at"],
-                      ids=self.ids.copy(), points=points, raw_points=self.raw_points.copy(),
-                      visible=np.isfinite(points).all(axis=1), masks=masks)
-        if self.single_mask:
-            result["mask"] = masks[0]
-        return result
+        # Both fields reflect this frame. Averaging with an earlier cup pose would
+        # place the estimated opening between its old and current locations.
+        return dict(frame_id=frame["frame_id"], captured_at=frame["captured_at"],
+                    ids=self.ids.copy(), points=points, raw_points=points.copy(),
+                    visible=np.isfinite(points).all(axis=1), masks=masks)
 
     @torch.inference_mode()
     def track(self, frame):
         points = np.full((len(self.ids), 3), np.nan, dtype=np.float32)
-        self.raw_points = points.copy()
         prediction = self.cutie.step(_rgb_tensor(frame["views"][0]["rgb"], self.device))
         # All permanent objects are registered together in label order at initialization.
-        labels = prediction.argmax(dim=0).cpu().numpy()
+        labels = prediction.argmax(dim=0)
         if self.visual_tracking:
             self._track_keypoints(frame, points, labels)
-        return self._result(frame, points, labels)
+        return self._result(frame, points, labels.cpu().numpy())
 
     def _track_keypoints(self, frame, points, labels):
         if len(frame["views"]) != 1:
             raise ValueError("Tracking requires one D405 view")
-        positions = [[] for _ in self.ids]
-        scores = [[] for _ in self.ids]
-        for index, view in enumerate(frame["views"]):
-            xyz = world_points(view)
-            grid = _patch_grid(self.dino, view, self.device)
-            similarity = _cosine_map(grid, self.refs, xyz.shape[:2])
-            valid = torch.as_tensor(np.isfinite(xyz).all(-1), device=self.device)
-            similarity.masked_fill_(~valid, -torch.inf)
-            if not self.single_mask:
-                regions = labels == self.site_labels[:, None, None]
-                similarity.masked_fill_(~torch.as_tensor(regions, device=self.device), -torch.inf)
-            # Identical DINO features on a tube or cup cannot identify distinct
-            # material sites globally. Restrict multi-site associations to their
-            # previous local 3-D cells, with a 4 cm search bound. The ordinary
-            # one-keypoint-per-object path retains its original matching.
+        view = frame["views"][0]
+        grid = _patch_grid(self.dino, view, self.device)
+        similarity = _cosine_map(grid, self.refs, labels.shape)
+        pixels, matched = _global_site_pixels(similarity, labels, self.site_labels)
+        observed = world_points(view, pixels)
+        # Associate in RGB first. A depth hole at the best visual match must
+        # not make some other visible surface become that landmark.
+        matched &= np.isfinite(observed).all(axis=1)
+        points[matched] = observed[matched]
+        if self.validate_multi_site_geometry:
             for group in self.multi_site_groups:
-                distances = np.linalg.norm(xyz[None] - self.last_sites[group, None, None], axis=-1)
-                nearest = distances.argmin(axis=0)
-                for local_index, site in enumerate(group):
-                    distance = distances[local_index]
-                    allowed = (nearest == local_index) & (distance <= .04)
-                    similarity[site].masked_fill_(~torch.as_tensor(allowed, device=self.device), -torch.inf)
-                    # Resolve near-identical feature scores locally instead of
-                    # averaging arbitrary far-apart pixels on a uniform object.
-                    penalty = np.nan_to_num(.10 * (distance / .04) ** 2, nan=0.)
-                    similarity[site] -= torch.as_tensor(penalty, device=self.device)
-            top, indices = similarity.flatten(1).topk(min(100, valid.numel()), dim=1)
-            for i, (values, flat_pixels) in enumerate(zip(top.cpu().numpy(), indices.cpu().numpy())):
-                keep = values >= .6
-                positions[i].append(xyz.reshape(-1, 3)[flat_pixels[keep]])
-                scores[i].append(values[keep])
-        for i in range(len(points)):
-            order = np.argsort(np.concatenate(scores[i]))[-100:]
-            observation = _robust_position(np.concatenate(positions[i])[order])
-            if observation is None:
-                self.history[i].clear()
-            else:
-                self.raw_points[i] = observation
-                self.history[i].append(observation)
-                points[i] = np.mean(self.history[i], axis=0)
-        for group in self.multi_site_groups:
-            observed = self.raw_points[group]
-            finite = np.isfinite(observed).all(axis=1)
-            pairs = finite[:, None] & finite[None, :]
-            measured = np.linalg.norm(observed[:, None] - observed[None, :], axis=-1)
-            reference = self.initial_site_distances[np.ix_(group, group)]
-            tolerance = np.maximum(.008, .2 * reference)
-            if (self.validate_multi_site_geometry
-                    and np.any(pairs & (np.abs(measured - reference) > tolerance))):
-                # Do not present collapsed/swapped anchors as usable insertion
-                # geometry, or feed the rejected observation into later seeds.
-                self.raw_points[group] = np.nan
-                points[group] = np.nan
-                for site in group:
-                    self.history[site].clear()
-            else:
-                # Functional landmark experiments retain the current local
-                # RGB-D estimate without certifying a rigid object shape.
-                self.last_sites[group[finite]] = observed[finite]
+                local = points[group]
+                measured = np.linalg.norm(local[:, None] - local[None, :], axis=-1)
+                reference = self.initial_site_distances[np.ix_(group, group)]
+                if np.any(np.abs(measured - reference) > np.maximum(.008, .2 * reference)):
+                    points[group] = np.nan
 
 
 @torch.inference_mode()
