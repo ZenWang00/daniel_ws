@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -139,6 +140,39 @@ with open(sys.argv[1], 'w') as f:
         self.assertEqual(code, 2)
         self.assertEqual(sum(e.get('state') == 'connecting' for e in events), 1)
         self.assertTrue(any(e.get('state') == 'error' for e in events))
+
+    def test_fci_refusal_retries_and_reports_success_when_state_returns(self):
+        # Match the actual libfranka error rather than substituting clean EOF.
+        message = ('Read-only robot state stream failed: libfranka: Connection to FCI refused. '
+                   'Please install FCI feature or enable FCI mode in Desk.')
+        self.assertFalse(relay.fatal_reader_error(1, message))
+        with tempfile.TemporaryDirectory() as folder:
+            count = Path(folder) / 'attempts'
+            source = f'''import json,pathlib,sys,time
+p=pathlib.Path({str(count)!r})
+n=int(p.read_text())+1 if p.exists() else 1
+p.write_text(str(n))
+if n < 3:
+    print({message!r},file=sys.stderr)
+    raise SystemExit(1)
+print(json.dumps({{'time_ms': 0}}),flush=True)
+time.sleep(.05)
+'''
+            sink = '''import json,sys
+with open(sys.argv[1], 'w') as f:
+    for line in sys.stdin:
+        f.write(line); f.flush()
+        if json.loads(line)['type']=='state': break
+'''
+            output = io.StringIO()
+            with patch('sys.stdout', output), patch('sys.stderr', io.StringIO()):
+                code, events = self.run_fake_session(source, sink)
+            self.assertEqual(code, 0)
+            self.assertEqual(count.read_text(), '3')
+            self.assertEqual(sum(e.get('state') == 'connecting' for e in events), 3)
+            self.assertFalse(any(e.get('state') == 'error' for e in events))
+            self.assertEqual(sum(e['type'] == 'state' for e in events), 1)
+            self.assertIn('Robot state stream connected', output.getvalue())
 
 
 class RemoteCommandTests(unittest.TestCase):

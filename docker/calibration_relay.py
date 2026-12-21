@@ -237,6 +237,9 @@ def run_session(container_command, reader_command, *, env=None, retry_delay=1.,
                             if not isinstance(payload, dict):
                                 raise ValueError('Robot state must be a JSON object')
                             events.state(payload, received)
+                            if last_state is None:
+                                print('[daniel-calibrate] Robot state stream connected; '
+                                      'waiting for Idle and a new stable capture window.', flush=True)
                             last_state = received
                         except (ValueError, TypeError) as exc:
                             detach_reader('Invalid robot state: ' + str(exc))
