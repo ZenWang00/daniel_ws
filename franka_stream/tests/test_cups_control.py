@@ -129,7 +129,9 @@ def closing_controller(clock=lambda: 20., stick_speed=.03):
     snapshot = {"pose": np.array(g["close_pose_world"])}
     c.step([0,0], False, True, snapshot)
     result = c.step([0,0], True, True, snapshot)
-    assert result["phase"] == "closing" and result["gripper"]["kind"] == "grasp"
+    assert result["phase"] == "closing"
+    # Not GraspNet's 3 cm opening: close until contact, with a firmer hold.
+    assert result["gripper"] == {"kind": "grasp", "width": .005, "force": 40.}
     return c, snapshot
 
 

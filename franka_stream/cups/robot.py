@@ -302,7 +302,8 @@ class Robot:
                 raise ValueError("Grasp width must be positive and force must be in (0, 70] N")
             goal = self._grasp_type.Goal(width=float(width), speed=.03, force=float(force))
             goal.epsilon.inner = min(.005, float(width) / 2.)
-            goal.epsilon.outer = .005
+            # Any object the hand meets on the way counts as held.
+            goal.epsilon.outer = .08 - float(width)
         else:
             goal = self._move_type.Goal(width=float(width), speed=.03)
         handle = GripperHandle(kind, self.clock(), client.send_goal_async(goal))

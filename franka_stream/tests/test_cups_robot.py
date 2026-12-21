@@ -445,6 +445,7 @@ def test_thin_object_width_does_not_accept_fully_closed_empty_gripper():
     handle = r.gripper_start("grasp", .002)
     assert sent[0].epsilon.inner == .001
     assert sent[0].width - sent[0].epsilon.inner > 0
+    assert sent[0].width + sent[0].epsilon.outer == pytest.approx(.08)
     assert handle is r._active
     with pytest.raises(RuntimeError,match="has not terminated"): r.gripper_start("grasp", .002)
 

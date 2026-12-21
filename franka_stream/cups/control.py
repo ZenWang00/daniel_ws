@@ -23,6 +23,10 @@ BASELINE_STICK_SPEED = .14
 CAPTURE_SPEED = .01
 # A is accepted within this distance of the grasp pose. The baseline uses .05 m.
 CAPTURE_RADIUS_M = .10
+# Close until contact. GraspNet's width includes clearance, so a hand sent to that
+# width can stop before it presses on the object. The baseline force is 20 N.
+GRIP_TARGET_WIDTH_M = .005
+GRIP_FORCE_N = 40.
 MIN_STAGE_TIMEOUT_S = 8.
 STAGE_TIMEOUT_MARGIN_S = 5.
 
@@ -222,8 +226,7 @@ class Controller:
         if reached:
             self.hold_pose = target.copy()
             self.phase = "closing"
-            grasp = self.grasps[self.core.locked_index]
-            return self._result(target, {"kind": "grasp", "width": float(grasp["width_m"]), "force": 20.},
+            return self._result(target, {"kind": "grasp", "width": GRIP_TARGET_WIDTH_M, "force": GRIP_FORCE_N},
                                 event="grasp_pose_reached")
         if self.core.capture_route.stage != previous:
             self._advance_steps = 0
