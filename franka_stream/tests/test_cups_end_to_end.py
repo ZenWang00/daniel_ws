@@ -311,6 +311,7 @@ class EndToEndTests(unittest.TestCase):
                     self.assertEqual(session['input_policy'], 'neutral_stick_then_direct_a_confirm_v1')
                     self.assertEqual(session['stick_speed_m_s'], stick_speed)
                     self.assertEqual(session['capture_speed_m_s'], .01)
+                    self.assertEqual(session['capture_turn_speed_rad_s'], .3)
                     self.assertEqual(session['controller_health'], dict(state='active', age_s=.01) if live else None)
                     recorded = json.loads((Path(directory)/'initial_frame.json').read_text())
                     self.assertEqual(recorded['frame_id'], frame['frame_id'])

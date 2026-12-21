@@ -163,10 +163,11 @@ python3 docker/station.py cups --live --calibration camera_calibration/d405_fran
 此参数仅调整摇杆驱动的目标推进，默认首次满推在 20 ms 内推进水平目标 0.2 mm，
 半推对应更小增量。原算法会保留未执行的目标领先量（最多 3 cm），并随接近进度调整高度和姿态，
 所以该数值不是实际末端、关节或角速度的硬限制，也不能保证不会触发已有的速度/加速度保护。
-A 确认后的自动平移固定为 0.01 m/s（`cups/control.py` 的 `CAPTURE_SPEED`），转姿态仍为 1.2 rad/s，
-两者都不受 `--stick-speed` 影响。每段超时为该段路程所需时间加 5 s，且不少于 8 s。
+A 确认后的自动平移目标固定按 0.01 m/s 推进，转姿态按 0.3 rad/s（`cups/control.py` 的 `CAPTURE_SPEED`
+和 `CAPTURE_TURN_SPEED`），每段最后 5 mm 也按该速度走完，不直接跳到终点。
+两者都不受 `--stick-speed` 影响。每段超时为该段平移或转动所需时间加 5 s，且不少于 8 s。
 速度配置在 B 重新计算后保留，写入 `session.json`、启动事件及 `fault.json` 的
-`stick_speed_m_s` 和 `capture_speed_m_s`。
+`stick_speed_m_s`、`capture_speed_m_s` 和 `capture_turn_speed_rad_s`。
 
 末端距当前选中 **grasp** 不超过 10 cm 时（`cups/control.py` 的 `CAPTURE_RADIUS_M`，原三杯为 5 cm），按新的 A 键按下沿确认；原状态机依次沿基坐标
 X、Y、Z 到 pre-grasp，再调整姿态、接近并闭合夹爪。A 在忙碌时不会提交第二次抓取。

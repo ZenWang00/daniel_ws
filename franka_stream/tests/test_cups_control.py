@@ -307,18 +307,19 @@ def test_measured_stage_completion_resets_the_wall_clock_deadline():
     now = [0.]
     c = Controller([grasp()], [1.], [1,0,0], clock=lambda:now[0])
     state = {"pose":np.array([.36,.01,.32,0,0,0,1.])}
-    c.step([0,0],True,True,state)
-    state["pose"][0] = .3
-    now[0] = 7.5
-    c.step([0,0],False,True,state)  # Emit exact X endpoint before changing axes.
-    now[0] = 7.6
-    c.step([0,0],False,True,state)
+    result = c.step([0,0],True,True,state)
+    while c.core.capture_route.stage == "x":
+        state["pose"][:3] = result["pose"][:3]
+        now[0] += .02
+        result = c.step([0,0],False,True,state)
     assert c.core.capture_route.stage == "y"
+    started = now[0]
+    assert started == pytest.approx(6., abs=.1)
     now[0] = 8.1
     assert c.step([0,0],False,True,state)["phase"] == "advancing"
-    now[0] = 15.59  # Y is short, so it keeps the original 8 s.
+    now[0] = started + 7.99  # Y is short, so it keeps the original 8 s.
     assert c.step([0,0],False,True,state)["phase"] == "advancing"
-    now[0] = 15.61
+    now[0] = started + 8.01
     assert c.step([0,0],False,True,state)["error"] == "approach_timeout"
 
 
@@ -344,8 +345,7 @@ def test_longest_capture_from_the_sphere_finishes_at_one_centimetre_per_second(l
     while result['phase'] == 'advancing':
         stage = c.core.capture_route.stage
         step = lag*(result['pose'][:3]-pose[:3])
-        # Within the 5 mm tolerance the core issues the exact endpoint at once.
-        if stage == 'x' and pose[0] > .306:
+        if stage == 'x':
             peak = max(peak, np.linalg.norm(step)/.02)
         pose[:3] += step
         now[0] += .02
@@ -353,3 +353,39 @@ def test_longest_capture_from_the_sphere_finishes_at_one_centimetre_per_second(l
     assert result['event'] == 'grasp_pose_reached'
     assert peak <= .0101
     assert 22. < now[0] < 26.
+
+
+@pytest.mark.parametrize('lag', [1., .1])
+@pytest.mark.parametrize('turn', [.6, np.pi - .01])
+def test_every_part_of_the_capture_keeps_the_set_speeds(lag, turn):
+    """No jump at the end of a stage, and a near half turn still beats its timeout."""
+    from scipy.spatial.transform import Rotation
+    from cups.control import CAPTURE_SPEED, CAPTURE_TURN_SPEED
+    now = [0.]
+    goal = Rotation.from_rotvec([.6*turn, 0., .8*turn])
+    target = grasp(pre=(.3,0,.3), close=(.34,0,.3))
+    for name in ('pregrasp_pose_world', 'close_pose_world'):
+        target[name] = np.r_[np.asarray(target[name], dtype=float)[:3], goal.as_quat()]
+    c = Controller([target], [1.], [1,0,0], clock=lambda: now[0])
+    pose = np.array([.303,.05,.324,0,0,0,1.])
+    command, stages = pose.copy(), []
+    result = c.step([0,0], True, True, dict(pose=pose))
+    while result['phase'] == 'advancing':
+        moved = np.linalg.norm(result['pose'][:3]-command[:3])
+        turned = (Rotation.from_quat(command[3:]).inv()*Rotation.from_quat(result['pose'][3:])).magnitude()
+        assert moved <= CAPTURE_SPEED*.02 + 1e-9
+        assert turned <= CAPTURE_TURN_SPEED*.02 + 1e-9
+        assert min(moved, turned) < 1e-9
+        stage = c.core.capture_route.stage
+        if not stages or stages[-1] != stage:
+            stages.append(stage)
+        command = result['pose'].copy()
+        pose[:3] += lag*(command[:3]-pose[:3])
+        start = Rotation.from_quat(pose[3:])
+        pose[3:] = (start*Rotation.from_rotvec(lag*(start.inv()*Rotation.from_quat(command[3:])).as_rotvec())).as_quat()
+        now[0] += .02
+        result = c.step([0,0], False, True, dict(pose=pose))
+    assert result['event'] == 'grasp_pose_reached', result['error']
+    assert stages == ['x', 'y', 'z', 'align', 'approach']
+    np.testing.assert_allclose(command, result['pose'], atol=1e-12)
+    np.testing.assert_allclose(result['pose'][:3], [.34,0,.3], atol=1e-12)

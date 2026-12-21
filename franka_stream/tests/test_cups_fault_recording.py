@@ -71,6 +71,7 @@ class FaultRecordingTests(unittest.TestCase):
         self.assertEqual(report['target_publish_count'], 1)
         self.assertEqual(report['stick_speed_m_s'], .01)
         self.assertEqual(report['capture_speed_m_s'], .01)
+        self.assertEqual(report['capture_turn_speed_rad_s'], .3)
         self.assertEqual(report['robot_snapshot']['robot_mode'], 4)
         self.assertEqual(report['latest_loop_snapshot']['robot_mode'], 2)
         self.assertEqual(report['robot_snapshot_source'], 'exception.robot_snapshot')

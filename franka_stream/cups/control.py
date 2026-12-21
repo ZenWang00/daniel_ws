@@ -9,18 +9,23 @@ import sys
 import time
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 _ROOT = str(Path(__file__).resolve().parents[2])
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 from ReKepLab.ReKep.cup_pair_control import CupPairControl
-from ReKepLab.ReKep.grasp_capture import assess_capture
+from ReKepLab.ReKep.grasp_capture import ANGLE_TOLERANCE_RAD, CaptureRoute, assess_capture
 
 
 DEFAULT_STICK_SPEED = .01
 BASELINE_STICK_SPEED = .14
 # Translation after A. The simulation baseline default is .04 m/s.
 CAPTURE_SPEED = .01
+# Turning after A, at the pregrasp position. The baseline turns at 1.2 rad/s.
+CAPTURE_TURN_SPEED = .3
+# The command may lead the measured TCP by at most this much (baseline value).
+CAPTURE_LEAD_M = .015
 # A is accepted within this distance of the grasp pose. The baseline uses .05 m.
 CAPTURE_RADIUS_M = .10
 # Close until contact. GraspNet's width includes clearance, so a hand sent to that
@@ -36,6 +41,60 @@ def validate_stick_speed(value):
     if not np.isfinite(speed) or not 0. < speed <= BASELINE_STICK_SPEED:
         raise ValueError('Stick target progression speed must be finite and in (0, 0.14] m/s')
     return speed
+
+
+class SteadyCaptureRoute(CaptureRoute):
+    """The baseline route and tolerances, with every part commanded at a set speed.
+
+    The baseline sends the endpoint of a stage as soon as the measured TCP is
+    within tolerance, so the arm covers the last 5 mm in one jump. Here a stage
+    ends only after its command has reached the endpoint at the set speed and the
+    measured TCP is within the same tolerance.
+    """
+
+    def advance(self, measured, dt, speed, position_tolerance=.005):
+        """Return the next command and whether the measured TCP has finished the route."""
+        measured = np.asarray(measured, dtype=float)
+        if not np.isfinite([dt, speed, position_tolerance]).all() or min(dt, speed, position_tolerance) <= 0.:
+            raise ValueError("Capture period, speed and tolerance must be positive")
+        if measured.shape != (7,) or not np.isfinite(measured).all():
+            raise ValueError("Expected a finite measured TCP pose")
+        misaligned = (Rotation.from_quat(measured[3:]).inv() * self._grasp_rotation).magnitude()
+        aligned = misaligned <= ANGLE_TOLERANCE_RAD
+        while self.stage != "done":
+            start, end = self.waypoints[self._stage_index:self._stage_index + 2]
+            turning = self.stage == "align"
+            delta = end[:3] - start[:3]
+            total = float(np.linalg.norm(self._turn if turning else delta))
+            if total <= 1e-9:
+                self._progress = total
+            if self._progress >= total:
+                at_position = np.linalg.norm(measured[:3] - end[:3]) <= position_tolerance
+                if at_position and (aligned or self.stage not in ("align", "approach")):
+                    self._stage_index += 1
+                    self._progress = 0.
+                    continue
+                self._command = end.copy()
+                return self._command.copy(), False
+            if turning:
+                self._progress = min(total, self._progress + CAPTURE_TURN_SPEED * dt)
+            else:
+                travelled = np.clip((measured[:3] - start[:3]) @ delta / total, 0., total)
+                self._progress = max(self._progress, min(total, self._progress + speed * dt,
+                                                         travelled + CAPTURE_LEAD_M))
+            if self._progress >= total:
+                self._command = end.copy()
+            else:
+                self._command = start.copy()
+                fraction = self._progress / total
+                if turning:
+                    self._command[3:] = (self._start_rotation *
+                                         Rotation.from_rotvec(self._turn * fraction)).as_quat()
+                else:
+                    self._command[:3] += fraction * delta
+            return self._command.copy(), False
+        at_grasp = np.linalg.norm(measured[:3] - self.grasp[:3]) <= position_tolerance
+        return self.grasp.copy(), bool(at_grasp and aligned)
 
 
 class Controller:
@@ -74,8 +133,11 @@ class Controller:
         """Commanded travel time of the current capture stage plus a stall margin."""
         route = self.core.capture_route
         index = min(route.stages.index(route.stage), len(route.waypoints)-2)
-        length = np.linalg.norm(route.waypoints[index+1, :3] - route.waypoints[index, :3])
-        return max(MIN_STAGE_TIMEOUT_S, length/self.core.capture_speed + STAGE_TIMEOUT_MARGIN_S)
+        start, end = route.waypoints[index:index + 2]
+        length = np.linalg.norm(end[:3] - start[:3])
+        angle = (Rotation.from_quat(start[3:]).inv() * Rotation.from_quat(end[3:])).magnitude()
+        travel = max(length / self.core.capture_speed, angle / CAPTURE_TURN_SPEED)
+        return max(MIN_STAGE_TIMEOUT_S, travel + STAGE_TIMEOUT_MARGIN_S)
 
     def _measure(self, measured):
         i = self.core.current_index
@@ -217,7 +279,9 @@ class Controller:
                 self.last_error = "input_not_ready" if not enabled else "outside_capture_sphere"
                 return self._result(pose, event="capture_rejected")
             self.last_error = None
-            self.core.begin_capture(measured, self.core.current_index)
+            index = self.core.current_index
+            self.core.begin_capture(measured, index)
+            self.core.capture_route = SteadyCaptureRoute(measured, self.core.pre[index], self.core.close[index])
             self.phase = "advancing"
             self._advance_steps = 0
             self._stage_started = self.clock()

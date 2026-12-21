@@ -14,7 +14,7 @@ import numpy as np
 from . import BASELINE_COMMIT
 from .camera import D405
 from .control_diagnostics import ControlTrace
-from .control import CAPTURE_RADIUS_M, CAPTURE_SPEED, DEFAULT_STICK_SPEED, validate_stick_speed
+from .control import CAPTURE_RADIUS_M, CAPTURE_SPEED, CAPTURE_TURN_SPEED, DEFAULT_STICK_SPEED, validate_stick_speed
 from .display import render, input_mapping
 from .input import CupPad, InputGate
 from .ipc import WorkerClient, atomic_json
@@ -238,6 +238,7 @@ class Experiment:
                     replan_button='B', grasp_completion_policy='manual_verification_no_auto_release_v1',
                     stick_speed_m_s=self.stick_speed,
                     capture_speed_m_s=CAPTURE_SPEED,
+                    capture_turn_speed_rad_s=CAPTURE_TURN_SPEED,
                     controller_health=controller_health,
                     camera=self.camera.manifest, cups_fixed_per_attempt=self.cups_fixed_per_attempt,
                     initial_frame=frame_payload(frame), camera_startup=frame['startup_stability'],
@@ -251,6 +252,7 @@ class Experiment:
                  gamepad=self.pad.name, fk_errors=self.validator.fk_errors, requires_lb=False,
                  stick_speed_m_s=self.stick_speed,
                  capture_speed_m_s=CAPTURE_SPEED,
+                 capture_turn_speed_rad_s=CAPTURE_TURN_SPEED,
                  controller_health=controller_health,
                  input_policy='neutral_stick_then_direct_a_confirm_v1')
         return frame
@@ -762,6 +764,7 @@ class Experiment:
             report.update(live=self.args.live, status=self.status, baseline_commit=BASELINE_COMMIT,
                           stick_speed_m_s=self.stick_speed,
                           capture_speed_m_s=CAPTURE_SPEED,
+                          capture_turn_speed_rad_s=CAPTURE_TURN_SPEED,
                           grasp_generation=self.detection_count,
                           elapsed_s=max(0., now-self.started_at),
                           execution_stage='initialization' if self.loop_started_at is None else 'control_loop',
