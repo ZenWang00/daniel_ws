@@ -5,6 +5,141 @@
 固定相机标定过程中，相机与基座保持不动，标记相对末端保持刚性固定。
 若标记重新夹持、转动或滑动，应开始新的采样会话，不混合前后观测。
 
+## station 连续预览与按键标定
+
+在 station 宿主的工作区根目录启动：
+
+```bash
+python3 docker/station.py calibrate
+```
+
+该入口沿用 `station → M70q → Franka` 的连接方式。D405 接在 station，
+图像窗口、检测和求解运行在已有 `runtime` 容器中；宿主通过 SSH 读取 M70q
+上的有限时长 `libfranka.read` 程序，将实测状态送入容器。只映射 D405，
+不要求 Xbox、GPU 或 ROS 控制器；SSH 密钥留在宿主。此入口不会启动控制器、
+移动机械臂、操作夹爪或切换 FCI。
+
+先完成下节的一次性准备，再按以下顺序使用：
+
+1. 固定相机和机器人基座，将带标记的方块刚性固定在末端。默认标记为
+   `DICT_6X6_50`、ID `2`、实测黑边 `0.040 m`；黑边尺寸不是方块或白纸的外尺寸。
+2. 由操作者开启 FCI，保持机器人 Idle。窗口会显示标记检测、机器人连接、
+   稳定性、已记录组数，以及最新标定结果实际使用的组数。
+3. 绿色 `READY` 出现后，点击相机窗口使其获得键盘焦点，再按 **空格**。
+   程序重新检查并保存最近完整的 20 帧稳定窗口；条件不足时不会预约稍后采样。
+   与任一已采姿态同时相差不足 5 mm 和 2° 的姿态不重复计数。
+4. 关闭 FCI 后手动调整末端，再重新开启 FCI。相机预览持续，断开期间不能采样。
+   程序自动重连，并重新积累图像和机器人稳定历史；不必重启脚本。
+5. 从第 4 个不同且有效的姿态起自动尝试求解。应改变位置和多个方向的旋转；
+   仅平移、围绕同一轴旋转或重复拍摄可能仍无法求解。窗口会提示需要补采的原因。
+6. 按 **Q** 或 **Esc**，等待当前保存和最新一轮计算结束后退出。终端显示结果路径。
+
+机器人静止历史覆盖图像窗口及此前至少 1 秒，要求 Idle、位姿变化不超过
+1 mm / 0.2°，接收年龄和间隔不超过 0.2 秒。图像使用下述既有视觉门槛。
+FCI 断开、读取器到期或重新连接时，旧配对窗口失效；新的稳定历史完整后才允许采样。
+相机设备、内参、标记参数或 `F_T_EE` 改变会停止本会话的新采样。
+相机被移动或方块重新夹持、滑动时，即使程序未能检测到，也应退出并开始新会话。
+
+每次启动创建 `tmp/d405-calibration/` 下的独立会话目录。可选择尚不存在的目录，
+或覆盖设备和标记参数：
+
+```bash
+python3 docker/station.py calibrate --output tmp/d405-calibration/my-session \
+  --serial CAMERA_SERIAL --dictionary DICT_6X6_50 --marker-id 2 --marker-size-m 0.040
+```
+
+将 `CAMERA_SERIAL` 替换为实际序列号；只有一台 D405 时可省略 `--serial`。
+地址可用 `--ssh-host`、`--remote-reader`、`--robot-ip` 覆盖；完整参数见
+`python3 docker/station.py calibrate --help`。
+
+### 一次性准备与更新
+
+station 需要可用的 runtime 镜像、D405 设备权限，以及本机桌面 `DISPLAY` 和
+`xauth`。使用已有图形入口；远程 SSH 的显示转发需另行配置。相机物理拔插后
+USB 节点可能改变，应退出容器再启动。仅更新本标定的 Python/Compose 源码时，
+已有 runtime 镜像可继续使用。
+
+SSH 要能无交互登录 M70q，因为自动重连使用 BatchMode。先在 station 宿主
+正常登录一次，核实主机身份；已有密钥时可执行 `ssh-copy-id franka@192.168.50.1`。
+暂不使用密钥时，也可在另一个终端先建立密码登录的复用连接，并在标定期间保持它：
+
+```bash
+ssh -M -N -o ControlMaster=auto \
+  -o 'ControlPath=~/.ssh/franka-stream-%r@%h:%p' \
+  franka@192.168.50.1
+```
+
+默认远端读取器为 `/tmp/d405-calibration/robot_state_reader`。已有该读取器时无需
+重新部署；M70q 重启清理 `/tmp` 后需重新准备。以下命令只复制和编译读取器，
+不会连接机器人；使用 M70q 原有 `~/franka_ros2_ws` 的 libfranka 环境。
+若该工作区实际位置不同，先将命令内的路径改成现有工作区，不需重建或替换机器人栈。
+在 station 工作区根目录执行：
+
+```bash
+ssh franka@192.168.50.1 'mkdir -p /tmp/d405-calibration/source'
+scp camera_calibration/robot_state_reader.cpp franka@192.168.50.1:/tmp/d405-calibration/source/
+scp docker/reader-CMakeLists.txt franka@192.168.50.1:/tmp/d405-calibration/source/CMakeLists.txt
+ssh franka@192.168.50.1 'bash -s' <<'REMOTE'
+set -e
+source /opt/ros/jazzy/setup.bash
+source "$HOME/franka_ros2_ws/install/setup.bash"
+cmake -S /tmp/d405-calibration/source -B /tmp/d405-calibration/build -DCMAKE_BUILD_TYPE=Release
+cmake --build /tmp/d405-calibration/build --parallel 2
+cat > /tmp/d405-calibration/robot_state_reader <<'READER'
+#!/usr/bin/env bash
+set -e
+source /opt/ros/jazzy/setup.bash
+source "$HOME/franka_ros2_ws/install/setup.bash"
+exec /tmp/d405-calibration/build/robot_state_reader "$@"
+READER
+chmod u+x /tmp/d405-calibration/robot_state_reader
+REMOTE
+```
+
+M70q 需要已有 C++ 编译器、CMake、该工作区的 libfranka 开发文件，以及 Ubuntu
+常用的 `bash`、`timeout`、`flock` 和 `setsid` 命令。CMake 找不到
+Franka 时先核实已 source 的工作区。SSH 认证失败、主机身份错误或 reader 缺失是
+部署问题；按终端提示修复后重新启动。FCI 临时停用则由程序自动等待和重连。
+
+之后更新 station 源码并启动：
+
+```bash
+git pull --ff-only
+python3 docker/station.py calibrate
+```
+
+### JSON 与诊断结果
+
+本会话的 `calibration.json` 沿用 `d405_franka_mount04_4poses_v1.json` 的完整字段布局，
+包括 `T_base_camera`、逆变换、`T_ee_marker`、`F_T_EE`、相机内参、标记信息、
+`dataset`、`validation`、`source_hashes` 和 `provenance`。所有 ID、时间、哈希及结果
+来自本次会话；历史 mount04 文件不是生成新标定所需的输入。
+
+原图、标注图和全部帧检测结果保留；联合角点拟合仅使用通过视觉门槛的帧，并记录
+所用索引。候选求解要求至少 4 个不同姿态且通过既有几何检查。正式求解器仍保持
+至少 8 组的原门槛，PARK/HORAUD 比较、矩阵残差和逐姿态留一结果如实保存在报告中。
+留一分析不参与全量结果的选择。
+
+输出是参考估计：`valid`、`calibrated`、`calibration_valid`、
+`independent_validation_passed`、`physical_accuracy_verified` 均不会仅因数量足够
+或拟合完成而变为 `true`。低训练误差不等于独立物理精度验证。
+保存与求解在后台进行；只有完整且对应当前样本版本的结果才原子更新 `calibration.json`。
+失败时保留样本和错误报告，已有成功结果保持原样，界面显示它实际使用的组数。
+会话数据位于 Git 忽略的 `tmp/` 中，`git pull` 不会把它变成公开实验数据。
+
+退出采集后，可以仅用已保存会话离线重算，不打开相机、不建立 SSH 连接，
+也不需要图形桌面：
+
+```bash
+python3 docker/station.py calibrate --solve-only tmp/d405-calibration/my-session
+```
+
+此命令只读取 `session.json` 清单中的已接收样本并核对其哈希，不递归把报告中的
+派生输入当作新姿态。它在 `reports/offline_<时间及唯一后缀>/` 保存新报告，成功后
+原子更新该会话的 `calibration.json`；失败时保留原结果。不应与同会话的采集同时运行。
+
+## 单次采样（保留入口）
+
 先按 `docker/README.md` 构建环境。以下命令在工作区根目录、已映射相机设备的
 `runtime` 容器中执行：
 

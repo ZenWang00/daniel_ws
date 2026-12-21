@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from datetime import datetime, timezone
 import importlib.util
 import ipaddress
 import json
@@ -294,14 +295,15 @@ def doctor(env: dict, mode: str) -> dict:
             'passed': all(c['ok'] for c in checks if c['required'])}
 
 
-def compose_prefix(env, devices=False, gui=False) -> list[str]:
+def compose_prefix(env, devices=False, gui=False, *, camera_only=False) -> list[str]:
     command = ['docker', 'compose', '--project-directory', str(ROOT),
                '--env-file', '/dev/null', '-f', str(ROOT / 'compose.yaml')]
-    if devices:
+    if devices or camera_only:
         cameras = discover_d405(env.get('DANIEL_D405_SERIAL', ''))
         if len(cameras) != 1:
             raise ValueError(f'Expected exactly one selected D405; found {len(cameras)}')
         camera = Path(cameras[0]['device'])
+    if devices:
         gamepad = select_gamepad(env.get('DANIEL_XBOX_DEVICE', 'auto'), discover_gamepads())
         joystick = Path(gamepad['device'])
         for device in (camera, joystick):
@@ -313,6 +315,12 @@ def compose_prefix(env, devices=False, gui=False) -> list[str]:
         print(f'[daniel-devices] {gamepad["name"]}: {joystick} -> container /dev/input/js0',
               file=sys.stderr, flush=True)
         command += ['-f', str(HERE / 'compose.devices.yaml')]
+    elif camera_only:
+        if not camera.exists() or not stat.S_ISCHR(camera.stat().st_mode):
+            raise ValueError(f'Device is absent or not a character device: {camera}')
+        env.update(DANIEL_D405_DEVICE=str(camera), DANIEL_USB_GID=str(camera.stat().st_gid),
+                   DANIEL_D405_SERIAL=cameras[0]['serial'])
+        command += ['-f', str(HERE / 'compose.camera.yaml')]
     if gui:
         display = env.get('DISPLAY', '')
         if not display or not shutil.which('xauth'):
@@ -350,6 +358,59 @@ def setup_cups(env, *, check=False):
     if check:
         command.append('--check')
     subprocess.run(command, env=env, check=True)
+
+
+def run_calibrate(args, env):
+    """Camera UI in runtime; only the host opens the passive SSH state stream."""
+    if args.solve_only:
+        if args.output:
+            raise ValueError('--output cannot be combined with --solve-only')
+        session = (ROOT / args.solve_only).resolve()
+        mounted_session = container_path(str(session))
+        if not (session / 'session.json').is_file():
+            raise ValueError('--solve-only requires an existing calibration session.json')
+        Path(env['DANIEL_CACHE_DIR']).mkdir(parents=True, exist_ok=True)
+        return subprocess.call(compose_prefix(env) + [
+            'run', '--rm', '--no-deps', '-T', 'runtime', 'python',
+            str(CONTAINER_ROOT / 'camera_calibration/solve_provisional_session.py'),
+            '--session', mounted_session], env=env)
+    if args.marker_id < 0 or not math.isfinite(args.marker_size_m) or args.marker_size_m <= 0:
+        raise ValueError('Marker ID must be nonnegative and marker size must be finite and positive')
+    if not args.dictionary.startswith('DICT_'):
+        raise ValueError('Use an OpenCV ArUco DICT_ dictionary name')
+    if not shutil.which('ssh'):
+        raise ValueError('Calibration needs the host OpenSSH client (ssh)')
+    if args.serial:
+        env['DANIEL_D405_SERIAL'] = args.serial
+    session = (ROOT / (args.output or ('tmp/d405-calibration/' +
+               datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S_%fZ')))).resolve()
+    mounted_session = container_path(str(session))
+    if session.exists():
+        raise ValueError('Calibration output already exists; use a new session directory')
+    spec = importlib.util.spec_from_file_location('calibration_relay', HERE / 'calibration_relay.py')
+    relay = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(relay)
+    ssh_command = relay.make_ssh_command(
+        args.ssh_host or 'franka@' + env['DANIEL_ROBOT_PC_IP'],
+        args.remote_reader, args.robot_ip or env['ROBOT_IP'], args.ssh_control_path)
+    prefix = compose_prefix(env, gui=True, camera_only=True)
+    Path(env['DANIEL_CACHE_DIR']).mkdir(parents=True, exist_ok=True)
+    name = 'daniel-calibrate-' + uuid4().hex[:12]
+    command = prefix + ['run', '--rm', '--no-deps', '-T', '-i', '--name', name,
+                        'runtime', 'python', str(CONTAINER_ROOT / 'camera_calibration/live_calibrate.py'),
+                        '--robot-source', 'stdin', '--output', mounted_session,
+                        '--serial', env['DANIEL_D405_SERIAL'], '--dictionary', args.dictionary,
+                        '--marker-id', str(args.marker_id), '--marker-size-m', str(args.marker_size_m)]
+    print(f'[daniel-calibrate] Passive state reads only; session: {session}', flush=True)
+    try:
+        return relay.run_session(command, ssh_command, env=env)
+    finally:
+        try:
+            subprocess.run(['docker', 'rm', '-f', name], env=env, timeout=8,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        print(f'[daniel-calibrate] Calibration output (when solved): {session / "calibration.json"}', flush=True)
 
 
 def capture_cups_controller_logs(session, env, phase):
@@ -539,6 +600,17 @@ def main(argv=None):
     p.add_argument('services', nargs='*', choices=SERVICES)
     sub.add_parser('config', help='Render the base Compose configuration')
     sub.add_parser('setup-cups', help='Download and verify fixed cup-model weights; no devices or robot access')
+    p = sub.add_parser('calibrate', help='Interactive D405 calibration with passive M70q state reads; no motion commands')
+    p.add_argument('--solve-only', metavar='SESSION', help='Recompute a saved session without camera, GUI, SSH or robot access')
+    p.add_argument('--output', help='New session directory inside the workspace; default: tmp/d405-calibration/<UTC>')
+    p.add_argument('--serial', help='D405 serial; otherwise use DANIEL_D405_SERIAL or the only D405')
+    p.add_argument('--dictionary', default='DICT_6X6_50')
+    p.add_argument('--marker-id', type=int, default=2)
+    p.add_argument('--marker-size-m', type=float, default=.040)
+    p.add_argument('--ssh-host', help='Default: franka@DANIEL_ROBOT_PC_IP')
+    p.add_argument('--remote-reader', default='/tmp/d405-calibration/robot_state_reader')
+    p.add_argument('--robot-ip', help='Robot address as seen by M70q; default: ROBOT_IP')
+    p.add_argument('--ssh-control-path', default=str(Path.home() / '.ssh/franka-stream-%r@%h:%p'))
     p = sub.add_parser('cups', help='Original cup experiment on D405/Franka; preview by default')
     p.add_argument('--calibration', required=True, help='Existing calibration JSON inside the workspace')
     p.add_argument('--api-config', help='Local API configuration file inside the workspace')
@@ -585,6 +657,8 @@ def main(argv=None):
             return 0
         if args.action == 'cups':
             return run_cups(args, env)
+        if args.action == 'calibrate':
+            return run_calibrate(args, env)
         if args.action == 'doctor':
             report = doctor(env, args.mode)
             if args.json:
