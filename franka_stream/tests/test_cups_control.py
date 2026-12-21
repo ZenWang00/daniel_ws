@@ -332,6 +332,7 @@ def test_longest_capture_from_the_sphere_finishes_at_one_centimetre_per_second(l
     while result['phase'] == 'advancing':
         stage = c.core.capture_route.stage
         step = lag*(result['pose'][:3]-pose[:3])
+        # Within the 5 mm tolerance the core issues the exact endpoint at once.
         if stage == 'x' and pose[0] > .306:
             peak = max(peak, np.linalg.norm(step)/.02)
         pose[:3] += step
