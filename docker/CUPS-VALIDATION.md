@@ -2,6 +2,11 @@
 
 日期：2026-12-18。算法基线：`master-thesis-workspace@7f1d398d5dffbc2bec3932f290ef6993c5c8617e`。
 
+## 2026-12-22：少走的距离由 1 cm 改回 2 cm
+
+用户在真机上观察到手前进太多。`CLOSE_BACKOFF_M` 由 0.01 改回 0.02：手比之前少伸进 1 cm，最后一段由 6 cm 变为 5 cm。
+其他不变。改动后只做了离线测试，未运动机器人。
+
 ## 2026-12-22：B 重算时画面暂停，避免控制循环超时
 
 `session-lqo7vnx6` 按 B 后，在检查 IK 时以 `Control loop missed the controller watchdog interval` 停止。

@@ -18,13 +18,13 @@ def test_graspnet_axes_and_actual_tool_transform_map_fingertip_center():
     pre, close = hand_grasp_poses(center,rotation,.02,ftcp,ftee)
     close_tcp = matrix(close) @ np.linalg.inv(ftee) @ ftcp
     pre_tcp = matrix(pre) @ np.linalg.inv(ftee) @ ftcp
-    # The pregrasp keeps its 7 cm; the closing pose stops 1 cm short of the 2 cm depth.
-    np.testing.assert_allclose(close_tcp[:3,3],center+(.02-.01)*rotation[:,0],atol=1e-13)
+    # The pregrasp keeps its 7 cm; the closing pose stops 2 cm short of the 2 cm depth.
+    np.testing.assert_allclose(close_tcp[:3,3],center+(.02-.02)*rotation[:,0],atol=1e-13)
     np.testing.assert_allclose(pre_tcp[:3,3],center+(.02-.07)*rotation[:,0],atol=1e-13)
     np.testing.assert_allclose(close_tcp[:3,2],rotation[:,0],atol=1e-13)
     np.testing.assert_allclose(close_tcp[:3,1],rotation[:,1],atol=1e-13)
     np.testing.assert_allclose(close_tcp[:3,0],-rotation[:,2],atol=1e-13)
-    np.testing.assert_allclose(close_tcp[:3,3]-pre_tcp[:3,3],.06*rotation[:,0],atol=1e-13)
+    np.testing.assert_allclose(close_tcp[:3,3]-pre_tcp[:3,3],.05*rotation[:,0],atol=1e-13)
 
 
 @pytest.mark.parametrize("depth,rotation", [(0,np.eye(3)),(.02,np.zeros((3,3))),(.02,np.diag([-1,1,1]))])
