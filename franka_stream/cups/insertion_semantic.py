@@ -1,7 +1,7 @@
 """Compile a bounded VLM plan and same-frame functional tube/cup references.
 
 The model selects existing observations. Execution and grasp feasibility use
-the existing grasp controller and original planned RGBDTulipControl.
+the existing grasp controller and the paper's insertion law.
 """
 import base64
 from copy import deepcopy
@@ -27,7 +27,7 @@ PICK_COMPLETION = ["gripper_action_finished", "keep_gripper_closed",
                    "operator_judges_grasp_no_automatic_empty_check"]
 PICK_ONLY_FINAL = PICK_FINAL + ["hold_current_pose_with_gripper_closed"]
 INSERT_APPROACH = ["steer_held_tip_to_opening"]
-INSERT_FINAL = ["insert_upright_at_user_pace", "withdraw_vertically_before_changing_cup", "hold_at_depth"]
+INSERT_FINAL = ["insert_upright_at_user_pace", "withdraw_upright_before_changing_cup", "hold_at_depth"]
 INSERT_COMPLETION = ["tip_inside_target_at_floor_gap_22mm_plus_minus_5mm",
                      "keep_gripper_closed", "operator_judges_insertion"]
 

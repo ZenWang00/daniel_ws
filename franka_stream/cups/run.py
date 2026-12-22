@@ -520,6 +520,10 @@ class Experiment:
         return self.future(select_cups, proposal['payload'], proposal['arrays'], self.directory,
                            api_config, status='Selecting black cylinder keypoint and semantic prior')
 
+    def measured_shapes(self):
+        """Objects whose whole shape the vision worker measures in every frame."""
+        return None
+
     def tracking_selection(self, selected):
         return self.ids, [s['mask_id'] for s in selected]
 
@@ -560,7 +564,8 @@ class Experiment:
         self.weights = [item['weight'] for item in selected]
         track_ids, track_masks = self.tracking_selection(selected)
         initialized = self.exchange(self.vision, 'initialize',
-                                    frame_payload(frame, ids=track_ids, mask_ids=track_masks),
+                                    frame_payload(frame, ids=track_ids, mask_ids=track_masks,
+                                                  shapes=self.measured_shapes()),
                                     status='Initializing persistent object identity')
         self.sample = self.bind_observation(frame, initialized)
         self.plan_initial_grasps()
@@ -842,7 +847,6 @@ def main(argv=None):
     parser.add_argument('--insert', action='store_true', help='Use original VLM task planner with the default tube-into-cup instruction')
     parser.add_argument('--task', help='Task instruction for the VLM pick/insert planner; activates planning mode')
     parser.add_argument('--insertion-speed', type=float, help='Insertion cursor speed; defaults to --stick-speed')
-    parser.add_argument('--insertion-geometry', help='Optional measured geometry JSON; default derives geometry from RGB-D keypoints')
     parser.add_argument('--device', default='/dev/input/js0')
     parser.add_argument('--stick-speed', type=validate_stick_speed, default=DEFAULT_STICK_SPEED,
                         metavar='MPS', help='Joystick target progression in (0, 0.14] m/s (default: 0.01)')

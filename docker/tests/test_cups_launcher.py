@@ -166,23 +166,6 @@ class CupsLauncherTests(unittest.TestCase):
                     self.assertNotIn('--task', command)
                     self.assertNotIn('--insert', command)
 
-    def test_optional_geometry_stays_inside_workspace(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            (root/'geometry.json').write_text('{}')
-            result, commands, _, _, _, _ = self.launch(root, [
-                '--insert', '--insertion-geometry', 'geometry.json'])
-            self.assertEqual(result, 0)
-            self.assertIn('/workspace/daniel_ws/geometry.json', commands[-1])
-        for options in (['--insert', '--insertion-geometry', '/etc/passwd'],
-                        ['--insertion-geometry', 'geometry.json'],
-                        ['--insert', '--insertion-geometry', 'missing.json']):
-            with self.subTest(options=options), tempfile.TemporaryDirectory() as folder:
-                result, commands, _, prepare, _, _ = self.launch(Path(folder), options)
-                self.assertEqual(result, 2)
-                self.assertFalse(commands)
-                prepare.assert_not_called()
-
     def test_invalid_insertion_speed_is_rejected_before_models_or_workers(self):
         for speed in ('0', '-0.01', 'nan', 'inf', '0.140001'):
             with self.subTest(speed=speed), tempfile.TemporaryDirectory() as folder:

@@ -4,8 +4,8 @@ import pytest
 from scipy.spatial.transform import Rotation
 
 from cups.hand_turn import LOWER, MOVING, UPPER, MAX_TURN_PER_M, arm_jacobian, turn_step
-from cups.insertion import InsertionControl, build_scene
-from test_cups_insertion import observations
+from cups.insertion import InsertionControl, TRANSIT_MARGIN_M, build_scene
+from test_cups_insertion import opening
 
 # Measured together on the robot when the tube had just been stood up (session ie5ulf80).
 JOINTS = np.array([2.03297472, -0.807688415, -2.86693573, -1.409989595, -2.034952641, 0.750525475, -0.399403989])
@@ -36,25 +36,26 @@ def follow(q, pose):
 
 
 def control(cup_xy=(2., 2.), pose=POSE):
-    """An upright tube held at the recorded pose, far from the only cup unless placed near."""
-    roles, ids, points, _ = observations(1)
+    """An upright tube at transit height in the recorded hand, far from the only cup unless placed near."""
     tip = pose[:3]-[0., 0., .18]
-    points[[0, 1, 2]] = pose[:3], pose[:3]+[0., 0., .03], pose[:3]-[0., 0., .05]
-    points[[3, 4]] = tip+[0., 0., .28], tip
-    points[5:] += np.r_[cup_xy, tip[2]-.05]-np.mean(points[5:9], axis=0)
-    scene = build_scene(roles, ids, points, pose, [1., 0., 0.], {})
-    scene.update(frame_id=30, captured_at=10.)
-    return InsertionControl(scene, [-1., -1.5, .02], [2.5, 2.5, .9], SPEED)
+    tube = dict(tip=tip, top=tip+[0., 0., .28], length_m=.28, radius_m=.008, tip_radius_m=.008)
+    rim = tip[2]-TRANSIT_MARGIN_M
+    scene = build_scene([dict(object_name='cup_01', mask_id=1, weight=1.)],
+                        dict(cup_01=opening(cup_xy, rim=rim, floor=rim-.08)), tube, pose, [1., 0., 0.],
+                        pose[:3], Rotation.from_quat(pose[3:]).apply([0., 1., 0.]))
+    c = InsertionControl(scene, [-1., -1.5, .02], [2.5, 2.5, .9], SPEED)
+    while not c.step([0., 0.], DT, pose)['ready_finished']:
+        pass
+    return c
 
 
 def push(c, direction, distance, free, start=(JOINTS, POSE)):
     """Steer straight for ``distance`` meters or until the arm cannot follow."""
-    q, pose, now, fastest = start[0].copy(), start[1].copy(), 11., 0.
+    q, pose, fastest = start[0].copy(), start[1].copy(), 0.
     stick = np.linalg.solve(c.core.table_mapping, direction)
     for _ in range(round(distance/SPEED/DT)):
-        now += DT
         extra = dict(joints=q, flange_to_ee=F_T_EE) if free else {}
-        pose = c.step(stick, DT, pose, now=now, **extra)['pose']
+        pose = c.step(stick, DT, pose, **extra)['pose']
         moved = follow(q, pose)
         if moved is None or np.any(moved < LOWER) or np.any(moved > UPPER):
             return None, pose, fastest
@@ -102,18 +103,18 @@ def test_turn_leaves_the_tube_path_unchanged():
 def test_released_stick_does_not_turn_the_hand():
     c = control()
     push(c, np.array([0., -1.]), .02, free=True)
-    pose, turn = c.pose, c.core.yaw_offsets_deg.copy()
-    for i in range(50):
-        c.step([0., 0.], DT, pose, now=20.+DT*i, joints=JOINTS, flange_to_ee=F_T_EE)
+    pose, turn = c.pose, c.core.turn
+    for _ in range(50):
+        c.step([0., 0.], DT, pose, joints=JOINTS, flange_to_ee=F_T_EE)
     np.testing.assert_array_equal(c.pose, pose)
-    np.testing.assert_array_equal(c.core.yaw_offsets_deg, turn)
+    assert c.core.turn == turn != 0.
 
 
 def test_turn_is_fixed_once_insertion_activates():
     tip = POSE[:2]
     c = control(cup_xy=tip+[.05, 0.])
     push(c, np.array([1., 0.]), .03, free=True)
-    np.testing.assert_array_equal(c.core.yaw_offsets_deg, 0.)
+    assert c.core.turn == 0.
 
 
 @pytest.mark.parametrize('distance', [0., 2e-4])

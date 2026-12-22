@@ -5,6 +5,7 @@ import json
 
 import numpy as np
 
+from .silhouette import measure_opening, measure_tube
 
 # The cup_pair_scene entry applies task_config(base, "cup_tray") in the original
 # master-thesis-workspace@7f1d398. Use its effective task values, not generic YAML.
@@ -70,6 +71,7 @@ class VisionWorker:
         self.mask_ids = None
         self.proposed = False
         self.proposal_members = None
+        self.measured = None
 
     def _model(self, payload):
         config = dict(DEFAULT_CONFIG, **payload.get("config", {}))
@@ -164,6 +166,13 @@ class VisionWorker:
                     or any(mask not in self.proposal_members or key not in self.proposal_members[mask]
                            for key, mask in zip(ids, masks))):
                 raise ValueError("Select distinct original IDs with their owned masks")
+            shapes = payload.get("shapes")
+            if shapes is not None and (
+                    any(mask not in masks for mask in [shapes["tube_mask_id"], *shapes["cup_mask_ids"]])
+                    or any(key not in ids for pair in shapes["tube_axis_ids"] for key in pair)):
+                raise ValueError("Measured objects must be among the tracked masks and keypoints")
+            self.measured = shapes
+            self.object_ids = list(dict.fromkeys(masks))
             frame = self.initial
             result = model.initialize(frame, masks, ids)
             self.ids = list(ids)
@@ -199,8 +208,32 @@ class VisionWorker:
         if raw_points.shape != points.shape:
             raise ValueError("Invalid raw keypoint observation shape")
         return dict(frame_id=result["frame_id"], captured_at=result["captured_at"], ids=self.ids,
-                    visible=np.isfinite(points).all(axis=1).tolist()), {
+                    visible=np.isfinite(points).all(axis=1).tolist(),
+                    shapes=self._shapes(frame["views"][0], raw_points, result)), {
                         "points": points, "raw_points": raw_points, "masks": masks}
+
+    def _shapes(self, view, points, result):
+        """Measure the tube and cups in this frame; an unusable view gives an error text."""
+        if self.measured is None:
+            return None
+        labels = np.asarray(result["labels"])
+        camera = view["intrinsic"], view["T_base_camera"]
+
+        def measure(function, mask_id, *extra):
+            mask = labels == self.object_ids.index(mask_id)+1
+            try:
+                shape = function(mask, view["depth"], *camera, *extra)
+            except (ValueError, np.linalg.LinAlgError) as error:
+                return dict(error=str(error))
+            if not all(np.isfinite(value).all() for value in shape.values()):
+                return dict(error="Shape measurement is not finite")
+            return {key: np.asarray(value).tolist() for key, value in shape.items()}
+
+        ends = [points[[self.ids.index(key) for key in pair]] for pair in self.measured["tube_axis_ids"]]
+        ends = next((pair for pair in ends if np.isfinite(pair).all()), None)
+        return dict(tube=dict(error="Tube keypoints are not visible") if ends is None else
+                    measure(measure_tube, self.measured["tube_mask_id"], *ends),
+                    cups={str(mask): measure(measure_opening, mask) for mask in self.measured["cup_mask_ids"]})
 
 
 def main(argv=None):

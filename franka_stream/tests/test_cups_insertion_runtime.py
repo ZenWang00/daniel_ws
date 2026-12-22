@@ -27,15 +27,29 @@ def input_state():
     return dict(stick=np.zeros(2), a_pressed=False, enabled=True)
 
 
-def bound_sample(frame_id=10, captured_at=99.):
+TUBE = dict(tip=[.4, 0., .15], top=[.4, 0., .35], length_m=.2, radius_m=.007, tip_radius_m=.008)
+CUP = dict(center=[.55, .1, .14], radius_m=.034, outer_radius_m=.038, floor_z=.06, area_m2=.008,
+           rim_arc_deg=180., outline_rms_m=.001)
+HIDDEN = dict(error='not visible')
+
+
+def bound_sample(frame_id=10, captured_at=99., tube=TUBE, cup=CUP):
     points = np.array([[.4, 0., .25], [.4, 0., .35], [.4, 0., .15],
                        [.595, .1, .20], [.55, .145, .20], [.505, .1, .20],
                        [.55, .055, .20], [.55, .1, .10]])
     arrays = dict(depth=np.ones((2, 2)), intrinsic=np.eye(3), T_base_camera=np.eye(4),
                   rgb=np.zeros((2, 2, 3), dtype=np.uint8))
     frame = dict(frame_id=frame_id, captured_at=captured_at, arrays=arrays)
-    return dict(frame=frame, points=points.copy(), raw_points=points.copy(),
-                masks=np.ones((len(points), 2, 2), dtype=bool))
+    return dict(frame=frame, points=points, masks=np.ones((len(points), 2, 2), dtype=bool),
+                shapes=dict(tube=deepcopy(tube), cups={'20': deepcopy(cup)}))
+
+
+def tracked(exp, sample):
+    frame = sample['frame']
+    reply = dict(payload=dict(frame_id=frame['frame_id'], captured_at=frame['captured_at'],
+                              ids=exp.tracking_ids.copy(), shapes=sample['shapes']),
+                 arrays={name: sample[name] for name in ('points', 'masks')})
+    exp.sample = exp.bind_observation(frame, reply)
 
 
 @pytest.fixture
@@ -53,9 +67,6 @@ def experiment(tmp_path):
                                 floor_keypoint_ids=[7], weight=1.)],
                      ids=exp.tracking_ids.copy(), mask_ids=[10, 10, 10, 20, 20, 20, 20, 20])
     exp.plan_stages = ['pick', 'insert']
-    exp.full_sample = bound_sample()
-    exp.sample = dict(frame=exp.full_sample['frame'], points=exp.full_sample['points'][:1],
-                      masks=exp.full_sample['masks'][:1])
     exp.grasps = [dict(keypoint_index=2, pregrasp_pose_world=[.33, 0., .25, 0., 0., 0., 1.],
                        close_pose_world=POSE.tolist(), width_m=.03,
                        validation=dict(F_T_EE=np.eye(4).tolist(), F_T_TCP=np.eye(4).tolist()))]
@@ -63,20 +74,15 @@ def experiment(tmp_path):
     exp.controller.hold_pose = POSE.copy()
     exp.controller.phase = 'closing'
     exp.handle = object()
-    exp.geometry = dict(tube_radius_m=.004, tube_length_m=.2, cup_inner_depths_m=[.1])
     exp.robot, exp.pad = Mock(), Mock()
     exp.robot.snapshot.return_value = snapshot()
     exp.future = Mock(side_effect=AssertionError('Unexpected model or worker call'))
+    for i in range(5):
+        tracked(exp, bound_sample(6+i, 98.6+.1*i))
     with patch.object(Experiment, 'plan_initial_grasps'):
         exp.plan_initial_grasps()
     yield exp
     exp.close()
-
-
-def insertion_stub():
-    return SimpleNamespace(core=SimpleNamespace(phase='transit', tip_command=None),
-        step=Mock(return_value=dict(pose=POSE.copy(), phase='transit', gripper=None,
-                                    selected=0, confidence=np.array([1.]))))
 
 
 @pytest.mark.parametrize('stages', [['pick'], ['pick', 'insert']])
@@ -115,42 +121,49 @@ def test_pick_only_does_not_require_cup_geometry_or_enter_insertion(experiment):
     exp.robot.gripper_start.assert_not_called()
 
 
-def test_initial_visible_floor_cache_keeps_absolute_measurement_and_original_frame(experiment):
+def test_worker_is_told_which_whole_objects_to_measure(experiment):
+    assert experiment.measured_shapes() == dict(tube_mask_id=10, cup_mask_ids=[20], tube_axis_ids=[[0, 1], [0, 1]])
+    experiment.roles['tube'].update(tip_keypoint_id=None)
+    assert experiment.measured_shapes()['tube_axis_ids'] == [[0, 1]]
+    experiment.plan_stages = ['pick']
+    assert experiment.measured_shapes() is None
+
+
+def test_planning_waits_until_tube_and_cups_are_measured(experiment):
     exp = experiment
-    exp.full_sample['raw_points'][-1] = [.557, .103, .10]
-    # A configured depth cannot replace an actual observation or its provenance.
-    exp.geometry_overrides = dict(cup_inner_depths_m=[.17], observed_floor_cache={
-        'cup_01': dict(xyz=[0., 0., 0.], rim=[0., 0., .17], frame=999, captured_at=999.)})
-    with patch.object(Experiment, 'plan_initial_grasps') as original, \
-         patch('cups.insertion_geometry.estimate_tube_geometry', side_effect=AssertionError('No dimension preflight')):
+    exp.cup_tracks.clear()
+    exp.tube_views.clear()
+    exp.tube = None
+    tracked(exp, bound_sample(20, 100., cup=dict(error='Not enough of a round rim is visible')))
+    views = [bound_sample(21+i, 100.1+.1*i) for i in range(5)]
+    exp.camera = SimpleNamespace(latest=Mock(side_effect=[view['frame'] for view in views]))
+    exp.vision = Mock()
+    replies = [dict(payload=dict(frame_id=view['frame']['frame_id'], captured_at=view['frame']['captured_at'],
+                                 ids=exp.tracking_ids, shapes=view['shapes']),
+                    arrays={name: view[name] for name in ('points', 'masks')}) for view in views]
+    with patch.object(exp, 'wait', side_effect=lambda poll, status: poll()), \
+         patch.object(exp, 'exchange', side_effect=replies), \
+         patch.object(Experiment, 'plan_initial_grasps') as original:
         exp.plan_initial_grasps()
     original.assert_called_once_with()
-    cache = exp.geometry['observed_floor_cache']['cup_01']
-    np.testing.assert_allclose(cache['xyz'], [.557, .103, .10])
-    np.testing.assert_allclose(cache['rim'], [.55, .10, .20])
-    assert cache['frame'] == 10 and cache['captured_at'] == 99.
-    assert cache['source_keypoint_ids'] == [7] and cache['semantic_role_verified'] is False
     record = json.loads((exp.directory/'initial-insertion-geometry.json').read_text())
-    assert record['geometry']['observed_floor_cache'] == exp.geometry['observed_floor_cache']
-    assert record['physical_accuracy_verified'] is False
+    np.testing.assert_allclose(record['cups']['cup_01']['center'], CUP['center'])
+    np.testing.assert_allclose(record['tube']['tip'], TUBE['tip'])
     exp.robot.gripper_start.assert_not_called()
 
 
-def test_uneven_mouth_and_unusual_floor_height_do_not_block_grasp_planning(experiment):
+@pytest.mark.parametrize('cup, text', [(dict(error='Not enough of a round rim is visible'), 'cup_01: Not enough'),
+                                       (dict(CUP, radius_m=.014, outer_radius_m=.018), 'no room for this tube')])
+def test_unusable_cup_stops_before_any_grasp_is_planned(experiment, cup, text):
     exp = experiment
-    exp.full_sample['raw_points'][3:7, 2] = [.021, .021, .062, .062]
-    exp.full_sample['raw_points'][-1] = [.61, .11, .07]
-    with patch.object(Experiment, 'plan_initial_grasps') as original, \
-         patch('cups.insertion_geometry.estimate_tube_geometry',
-               side_effect=AssertionError('No shape certification')):
+    exp.cup_tracks.clear()
+    for i in range(5):
+        tracked(exp, bound_sample(20+i, 100.+.1*i, cup=cup))
+    with patch('cups.insertion_runtime.SHAPE_WAIT_S', -1.), \
+         patch.object(Experiment, 'plan_initial_grasps') as original, \
+         pytest.raises((RuntimeError, ValueError), match=text):
         exp.plan_initial_grasps()
-    original.assert_called_once_with()
-    cache = exp.geometry['observed_floor_cache']['cup_01']
-    np.testing.assert_allclose(cache['xyz'], [.61, .11, .07])
-    np.testing.assert_allclose(cache['rim'], [.55, .10, .0415])
-    record = json.loads((exp.directory/'initial-insertion-geometry.json').read_text())
-    assert record['source'] == 'functional_keypoint_estimate'
-    exp.future.assert_not_called()
+    original.assert_not_called()
 
 
 @pytest.mark.parametrize('status', ['succeeded', 'failed'])
@@ -158,7 +171,7 @@ def test_terminal_grasp_starts_handoff_without_second_a_lb_or_grasp_classificati
     exp = experiment
     with patch('cups.insertion_runtime.time.monotonic', return_value=100.):
         result = exp.compute_target(input_state(), snapshot(), dict(status=status, error=''), .02)
-    assert result['phase'] == 'transit'
+    assert result['phase'] == 'lift'
     assert exp.stage == 'carry' and exp.insertion_requested_at == 100.
     np.testing.assert_array_equal(result['pose'], POSE)
     assert result['gripper'] is None and exp.insertion is not None
@@ -264,32 +277,23 @@ def close_gripper(exp, measured=None, now=100.):
         return exp.compute_target(input_state(), snapshot(now, measured), dict(status='succeeded', error=''), .02)
 
 
-def tracked(exp, sample):
-    frame = sample['frame']
-    reply = dict(payload=dict(frame_id=frame['frame_id'], captured_at=frame['captured_at'],
-                              ids=exp.tracking_ids.copy()),
-                 arrays={name: sample[name] for name in ('points', 'raw_points', 'masks')})
-    exp.sample = exp.bind_observation(frame, reply)
-
-
-def test_handoff_binds_cached_world_geometry_at_measured_close_and_holds_first_tick(experiment):
+def test_handoff_binds_the_last_whole_view_at_measured_close_and_holds_first_tick(experiment):
     exp = experiment
-    hidden = bound_sample(11, 99.1)
-    hidden['raw_points'][:] = np.nan
-    tracked(exp, hidden)
+    tracked(exp, bound_sample(11, 99.1, tube=HIDDEN, cup=HIDDEN))
+    # The approaching hand hides the lower end: the tube only looks shorter.
+    tracked(exp, bound_sample(12, 99.2, tube=dict(TUBE, tip=[.4, 0., .2], length_m=.15)))
     closure = POSE.copy()
     closure[0] += .024
     closure[3:] = [0., 1., 0., 0.]  # invert the local tip direction
     result = close_gripper(exp, closure)
     scene = exp.insertion.scene
     np.testing.assert_array_equal(result['pose'], closure)
-    np.testing.assert_allclose(scene['stem_bottom_in_ee_m'], [.024, 0., .1])
+    np.testing.assert_allclose(scene['tube']['ends_in_ee_m'][0], [.024, 0., .1], atol=1e-12)
     np.testing.assert_allclose(exp.insertion.held_endpoints(closure), [[.4, 0., .15], [.4, 0., .35]])
-    np.testing.assert_allclose(scene['mouths'], [[.55, .1, .2]])
-    assert scene['frame_id'] == 10 and scene['captured_at'] == 99.
-    assert scene['confirmed_at'] == scene['paired_robot_received_at'] == 100.
-    assert scene['floor_sources'] == ['cached_keypoint_estimate']
-    assert not scene['physical_grasp_validated'] and not scene['requires_lb']
+    np.testing.assert_allclose(exp.insertion.mouths, [CUP['center']])
+    assert scene['tube_reference'] == dict(frame_id=10, captured_at=99., source='rgbd')
+    assert scene['closed_at'] == scene['robot_received_at'] == 100.
+    assert not scene['physical_grasp_validated']
     assert json.loads((exp.directory/'insertion-handoff-1.json').read_text()) == scene
     assert exp.handoff_count == 1 and exp.stage == 'carry'
     assert not exp.pad.gate.update([1,0], False, False)['enabled']
@@ -322,51 +326,42 @@ def test_upright_tube_twisted_by_slanted_jaws_is_stood_up_from_its_closed_direct
     assert (Rotation.from_quat(pose[3:])*Rotation.from_quat(closure[3:]).inv()).magnitude() == pytest.approx(np.deg2rad(40.), abs=.01)
 
 
-def test_endpoints_seen_after_closing_replace_the_pad_estimate(experiment):
+def test_whole_views_after_closing_refine_the_pad_estimate(experiment):
     exp = experiment
     closure = POSE.copy()
     closure[3:] = Rotation.from_euler('x', 40., degrees=True).as_quat()
     close_gripper(exp, closure)
-    seen = bound_sample(11, 100.02)
-    seen['raw_points'][1:3] = [[.4, .05, .34], [.4, -.05, .16]]
-    tracked(exp, seen)
-    with patch('cups.insertion_runtime.time.monotonic', return_value=100.04):
-        exp.compute_target(input_state(), snapshot(100.02, closure), None, .02)
-    np.testing.assert_allclose(exp.insertion.held_endpoints(closure), [[.4, -.05, .16], [.4, .05, .34]], atol=1e-9)
+    wrist = Rotation.from_quat(closure[3:])
+    # The camera sees the tube 5 degrees further round within the pad plane.
+    turn = Rotation.from_euler('y', 5., degrees=True)
+    local = turn.apply(exp.insertion.local_ends)
+    ends = closure[:3]+wrist.apply(local)
+    for i in range(5):
+        stamp = 100.02+.1*i
+        tracked(exp, bound_sample(11+i, stamp, tube=dict(TUBE, tip=ends[0].tolist(), top=ends[1].tolist())))
+        with patch('cups.insertion_runtime.time.monotonic', return_value=stamp+.02), \
+             patch.object(exp.insertion, '_get_ready', return_value=''):
+            exp.compute_target(input_state(), snapshot(stamp, closure), None, .02)
+    np.testing.assert_allclose(exp.insertion.local_ends, local, atol=1e-9)
 
 
-def test_pregrasp_keeps_last_independent_tube_and_cup_references(experiment):
+def test_moved_tube_and_cup_are_followed_until_the_hand_closes(experiment):
     exp = experiment
-    tube = bound_sample(11, 99.2)
-    tube['raw_points'][:3, 0] += .01
-    tube['raw_points'][3:] = np.nan
-    tracked(exp, tube)
-    cup = bound_sample(12, 99.7)
-    cup['raw_points'][:3] = np.nan
-    cup['raw_points'][3:, 1] += .015
-    tracked(exp, cup)
+    tracked(exp, bound_sample(11, 99.2, tube=dict(TUBE, tip=[.41, 0., .15], top=[.41, 0., .35]), cup=HIDDEN))
+    for i in range(5):
+        tracked(exp, bound_sample(12+i, 99.3+.1*i, tube=HIDDEN, cup=dict(CUP, center=[.55, .13, .14])))
     close_gripper(exp)
-    scene = exp.insertion.scene
-    assert scene['tube_reference']['frame_id'] == 11
-    assert scene['cup_references']['cup_01']['frame_id'] == 12
-    np.testing.assert_allclose(scene['stem_bottom'], [.41, 0., .15])
-    np.testing.assert_allclose(scene['mouths'][0], [.55, .115, .20])
-    assert exp.insertion.static_floors['cup_01']['frame'] == 12
+    assert exp.insertion.scene['tube_reference']['frame_id'] == 11
+    np.testing.assert_allclose(exp.insertion.held_endpoints(POSE)[0], [.41, 0., .15])
+    np.testing.assert_allclose(exp.insertion.mouths[0], [.55, .13, .14])
 
 
-def test_moved_cup_with_hidden_floor_invalidates_old_floor_without_blocking_carry(experiment):
+@pytest.mark.parametrize('change', [dict(area_m2=.0068), dict(outer_radius_m=.046), dict(center=[.56, .13, .16])])
+def test_partly_hidden_cup_keeps_its_place(experiment, change):
     exp = experiment
-    cup = bound_sample(11, 99.7)
-    cup['raw_points'][3:7, 1] += .02
-    cup['raw_points'][-1] = np.nan
-    tracked(exp, cup)
-    close_gripper(exp)
-    assert exp.stage == 'carry'
-    assert exp.insertion.scene['floor_sources'] == ['unknown']
-    assert exp.insertion.scene['bases'] == [[None, None, None]]
-    assert exp.insertion.scene['cup_inner_depths_m'] == [None]
-    assert 'cup_01' not in exp.geometry['observed_floor_cache']
-    assert 'cup_01' not in exp.insertion.static_floors
+    for i in range(10):
+        tracked(exp, bound_sample(11+i, 99.1+.01*i, cup=dict(dict(CUP, center=[.56, .13, .14]), **change)))
+    np.testing.assert_allclose(exp.cup_tracks['cup_01'].value['center'], CUP['center'])
 
 
 def test_b_while_carrying_keeps_estimated_attachment_until_next_observation(experiment):
@@ -377,152 +372,106 @@ def test_b_while_carrying_keeps_estimated_attachment_until_next_observation(expe
     old_grasps = deepcopy(exp.grasps)
     with patch('cups.insertion_runtime.time.monotonic', return_value=101.):
         assert exp.request_replan(snapshot(101., moved), dict(status='succeeded', error=''))
-    hidden = bound_sample(12, 101.1)
-    hidden['raw_points'][1:3] = np.nan
-    tracked(exp, hidden)
+    tracked(exp, bound_sample(12, 101.1, tube=HIDDEN))
     exp.install_grasps(exp.sample, old_grasps)
     exp.controller.phase = 'closing'
     moved[1] += .02
     close_gripper(exp, moved, now=101.2)
     scene = exp.insertion.scene
-    assert scene['tube_reference']['source'] == 'held_fk_at_replan'
-    np.testing.assert_allclose(scene['stem_bottom_in_ee_m'], [0., 0., -.1])
-    np.testing.assert_allclose(scene['stem_bottom'], [.4, .10, .15])
+    assert scene['tube_reference']['source'] == 'held_fk_at_replan' and scene['tube_seating'] is None
+    np.testing.assert_allclose(scene['tube']['ends_in_ee_m'][0], [0., 0., -.1], atol=1e-12)
+    np.testing.assert_allclose(exp.insertion.held_endpoints(moved)[0], [.4, .10, .15])
     assert exp.handoff_count == 2
 
 
-def test_delayed_tracking_corrects_the_wrist_anchor_once_without_live_depth_evidence(experiment):
+def test_tube_put_down_after_b_is_found_again(experiment):
     exp = experiment
     close_gripper(exp)
-    sample = bound_sample(11, 100.12)
-    sample['raw_points'][:2] = np.nan
-    sample['raw_points'][2, 0] += .002
-    tracked(exp, sample)
-    capture_pose = POSE.copy()
-    capture_pose[0] += .001
-    exp.pose_history.append((100.12, capture_pose))
-    current = POSE.copy()
-    current[0] += .005
-    with patch('cups.insertion_runtime.time.monotonic', return_value=100.92):
-        result = exp.compute_target(input_state(), snapshot(100.92, current), None, .02)
-        again = exp.compute_target(input_state(), snapshot(100.92, current), None, .02)
-    assert result['frame_consumed'] and not again['frame_consumed']
-    packet = result['observation']
-    assert not packet['frame_valid'] and not packet['relative_depth']
-    tip = packet['flowers']['tube_01']['tip']
-    assert tip['source'] == 'wrist_fk' and tip['reference']['frame_id'] == 11
-    np.testing.assert_allclose(tip['xyz'], [.406, 0., .15])
-    logs = [json.loads(line) for line in (exp.directory/'events.jsonl').read_text().splitlines()]
-    observations = [row for row in logs if row['event'] == 'insertion_observation']
-    assert len(observations) == 1 and not observations[0]['fresh']
-    assert observations[0]['tracking_age_s'] == pytest.approx(.8)
-
-
-def test_b_refresh_does_not_resurrect_a_floor_invalidated_during_carry(experiment):
-    exp = experiment
-    close_gripper(exp)
-    moved = bound_sample(11, 100.2)
-    moved['raw_points'][3:7, 1] += .02
-    moved['raw_points'][-1] = np.nan
-    tracked(exp, moved)
-    with patch('cups.insertion_runtime.time.monotonic', return_value=100.2):
-        exp.compute_target(input_state(), snapshot(100.2), None, .02)
-    assert 'cup_01' not in exp.insertion.static_floors
     old_grasps = deepcopy(exp.grasps)
     with patch('cups.insertion_runtime.time.monotonic', return_value=101.):
         assert exp.request_replan(snapshot(101.), dict(status='succeeded', error=''))
-    hidden = bound_sample(12, 101.1)
-    hidden['raw_points'][1:] = np.nan
-    tracked(exp, hidden)
+    tracked(exp, bound_sample(12, 101.1, tube=dict(TUBE, tip=[.42, 0., .15], top=[.42, 0., .35])))
     exp.install_grasps(exp.sample, old_grasps)
     exp.controller.phase = 'closing'
     close_gripper(exp, now=101.2)
-    assert exp.insertion.scene['floor_sources'] == ['unknown']
-    assert exp.insertion.scene['bases'] == [[None, None, None]]
-    assert 'cup_01' not in exp.insertion.static_floors
+    assert exp.insertion.scene['tube_reference'] == dict(frame_id=12, captured_at=101.1, source='rgbd')
+    np.testing.assert_allclose(exp.insertion.held_endpoints(POSE)[0], [.42, 0., .15])
 
 
-def test_b_preserves_real_rim_layout_and_newer_partial_fit_separately(experiment):
+def test_vision_payload_stays_bound_to_exact_frame_and_ids(experiment):
     exp = experiment
-    original = exp.full_sample['raw_points'][3:7].copy()
-    close_gripper(exp)
-    moved = bound_sample(11, 100.2)
-    moved['raw_points'][3:7, 1] += .02
-    moved['raw_points'][6:] = np.nan
-    tracked(exp, moved)
-    with patch('cups.insertion_runtime.time.monotonic', return_value=100.2):
-        exp.compute_target(input_state(), snapshot(100.2), None, .02)
-    old_grasps = deepcopy(exp.grasps)
-    with patch('cups.insertion_runtime.time.monotonic', return_value=101.):
-        assert exp.request_replan(snapshot(101.), dict(status='succeeded', error=''))
-    preclose = bound_sample(12, 101.1)
-    preclose['raw_points'][3:7, 1] += .025
-    preclose['raw_points'][5] = np.nan
-    tracked(exp, preclose)
-    exp.install_grasps(exp.sample, old_grasps)
-    exp.controller.phase = 'closing'
-    close_gripper(exp, now=101.2)
-    scene = exp.insertion.scene
-    np.testing.assert_allclose(scene['landmark_bindings'][0]['mouth_observed_points'], original)
-    np.testing.assert_allclose(scene['mouths'][0], original.mean(axis=0) + [0, .025, 0])
-    assert scene['cup_references']['cup_01']['layout_frame_id'] == 10
-    assert scene['cup_references']['cup_01']['frame_id'] == 12
-    again = bound_sample(13, 101.3)
-    again['raw_points'][3:7, 0] += .03
-    again['raw_points'][3] = np.nan  # A different three of the four original IDs.
-    tracked(exp, again)
-    with patch('cups.insertion_runtime.time.monotonic', return_value=101.3):
-        exp.compute_target(input_state(), snapshot(101.3), None, .02)
-    np.testing.assert_allclose(exp.insertion.mouths[0], original.mean(axis=0) + [.03, 0, 0])
-
-
-def test_handoff_retains_known_center_when_no_complete_rim_layout_is_available(experiment):
-    exp = experiment
-    exp.pregrasp_points[3:7] = np.nan
-    close_gripper(exp)
-    assert exp.stage == 'carry'
-    assert exp.insertion.scene['landmark_bindings'][0]['mouth_observed_points'] is None
-    np.testing.assert_allclose(exp.insertion.mouths[0], [.55, .1, .20])
-
-
-def test_vision_payload_and_raw_geometry_stay_bound_to_exact_frame_and_ids(experiment):
-    exp = experiment
-    full = bound_sample()
-    reply = dict(payload=dict(frame_id=10, captured_at=99., ids=exp.tracking_ids.copy()),
-                 arrays=dict(points=full['points'].copy(), raw_points=full['raw_points'].copy(),
-                             masks=full['masks'].copy()))
+    full = bound_sample(11, 99.1)
+    reply = dict(payload=dict(frame_id=11, captured_at=99.1, ids=exp.tracking_ids.copy(), shapes=full['shapes']),
+                 arrays=dict(points=full['points'].copy(), masks=full['masks'].copy()))
     tube_only = exp.bind_observation(full['frame'], reply)
     np.testing.assert_array_equal(tube_only['points'], full['points'][:1])
-    np.testing.assert_array_equal(exp.full_sample['raw_points'], full['raw_points'])
     assert len(tube_only['masks']) == 1 and len(exp.full_sample['masks']) == len(exp.tracking_ids)
     bad = deepcopy(reply)
     bad['payload']['captured_at'] += .1
     with pytest.raises(ValueError, match='different frame'):
         exp.bind_observation(full['frame'], bad)
-    bad = deepcopy(reply)
-    bad['arrays']['raw_points'] = np.zeros((1, 3))
-    with pytest.raises(ValueError, match='raw keypoints'):
-        exp.bind_observation(full['frame'], bad)
 
 
-def test_carry_forwards_only_new_frame_with_nearest_measured_pose_and_no_a(experiment):
+def test_each_view_is_used_once_with_the_pose_of_its_capture_time(experiment):
     exp = experiment
-    exp.stage = 'carry'
-    exp.insertion = insertion_stub()
-    exp.last_target_frame = None
-    exp.insertion_requested_at = 100.
-    exp.full_sample = bound_sample(11, 100.1)
-    exp.pose_history.extend([(100.05, POSE.copy()), (100.105, POSE.copy())])
-    with patch('cups.insertion_runtime.time.monotonic', return_value=100.12):
-        first = exp.compute_target(input_state(), snapshot(100.12), None, .02)
-        second = exp.compute_target(input_state(), snapshot(100.13), None, .02)
-    calls = exp.insertion.step.call_args_list
-    assert calls[0].kwargs['frame_metadata']['frame_id'] == 11
-    assert calls[0].kwargs['frame_metadata']['paired_robot_received_at'] == 100.105
-    assert set(calls[1].kwargs) == {'now', 'joints', 'flange_to_ee'}
-    np.testing.assert_array_equal(calls[1].kwargs['joints'], snapshot()['q'])
-    assert first['gripper'] is None and second['gripper'] is None
+    close_gripper(exp)
+    tracked(exp, bound_sample(11, 100.1))
+    early, late = POSE.copy(), POSE.copy()
+    late[2] += .001
+    exp.pose_history.extend([(100.05, early), (100.105, late)])
+    with patch.object(exp.insertion, 'see_tube', return_value=True) as see, \
+         patch('cups.insertion_runtime.time.monotonic', return_value=100.4):
+        exp.compute_target(input_state(), snapshot(100.4), None, .02)
+        exp.compute_target(input_state(), snapshot(100.42), None, .02)
+    see.assert_called_once()
+    np.testing.assert_array_equal(see.call_args.args[1], late)
+    rows = [json.loads(line) for line in (exp.directory/'events.jsonl').read_text().splitlines()]
+    rows = [row for row in rows if row['event'] == 'insertion_observation']
+    assert len(rows) == 1 and rows[0]['tube_used'] and rows[0]['age_s'] == pytest.approx(.3)
     exp.future.assert_not_called()
+
+
+def test_view_without_a_wrist_pose_at_its_time_is_not_used(experiment):
+    exp = experiment
+    close_gripper(exp)
+    tracked(exp, bound_sample(11, 100.2))
+    with patch.object(exp.insertion, 'see_tube') as see, \
+         patch('cups.insertion_runtime.time.monotonic', return_value=100.4):
+        exp.compute_target(input_state(), snapshot(100.4), None, .02)
+    see.assert_not_called()
+
+
+def test_whole_run_from_closing_to_the_cup_and_back(experiment):
+    """Lift, stand up, steer in, withdraw: all through the runtime with a following arm."""
+    exp = experiment
+    closure = POSE.copy()
+    closure[3:] = Rotation.from_euler('x', 40., degrees=True).as_quat()
+    result, now, phases = close_gripper(exp, closure), 100., []
+    exp.pad.gate = Mock()
+    target = np.array(CUP['center'][:2])
+
+    def tick(stick):
+        nonlocal result, now
+        now += .02
+        with patch('cups.insertion_runtime.time.monotonic', return_value=now):
+            result = exp.compute_target(dict(input_state(), stick=stick), snapshot(now, result['pose']), None, .02)
+        if not phases or phases[-1] != result['phase']:
+            phases.append(result['phase'])
+
+    while exp.insertion.core is None:
+        tick(np.zeros(2))
+
+    for goal in (target, np.array([.42, 0.])):
+        while np.linalg.norm(goal-exp.insertion.core.u) > 3e-4:
+            error = goal-exp.insertion.core.u
+            tick(exp.insertion.core.table_mapping.T @ error/max(np.linalg.norm(error), .01*.02))
+        tip = exp.insertion.held_endpoints(result['pose'])[0]
+        if goal is target:
+            np.testing.assert_allclose(tip, [*target, CUP['floor_z']+.022], atol=1e-3)
+    assert tip[2] == pytest.approx(CUP['center'][2]+.05, abs=1e-3)
+    assert phases == ['lift', 'upright', 'transit', 'insert', 'transit']
+    assert exp.display_state()['selected'] == 0
+    exp.robot.gripper_start.assert_not_called()
 
 
 def test_keypoint_height_limit_never_lowers_commanded_pose_limit(experiment, tmp_path):

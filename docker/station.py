@@ -443,13 +443,6 @@ def run_cups(args, env):
     keypoint_min_z = getattr(args, 'keypoint_min_z', None)
     if keypoint_min_z is not None and not math.isfinite(keypoint_min_z):
         raise ValueError('--keypoint-min-z must be a finite height in metres')
-    insertion_geometry = getattr(args, 'insertion_geometry', None)
-    if insertion_geometry:
-        if not (getattr(args, 'insert', False) or bool(getattr(args, 'task', None))):
-            raise ValueError('--insertion-geometry requires --insert or --task')
-        insertion_geometry = container_path(insertion_geometry)
-        if not (ROOT / args.insertion_geometry).resolve().is_file():
-            raise ValueError('Insertion geometry JSON does not exist inside the workspace')
     calibration = container_path(args.calibration)
     if not (ROOT / args.calibration).resolve().is_file():
         raise ValueError('Calibration file does not exist; place the existing calibration inside this workspace')
@@ -501,8 +494,6 @@ def run_cups(args, env):
                     '--calibration', calibration, '--stick-speed', str(stick_speed)]
         if (getattr(args, 'insert', False) or bool(getattr(args, 'task', None))):
             command += ['--insert', '--insertion-speed', str(insertion_speed)]
-            if insertion_geometry:
-                command += ['--insertion-geometry', insertion_geometry]
         if getattr(args, 'task', None):
             command += ['--task', args.task]
         if api_config:
@@ -634,7 +625,6 @@ def main(argv=None):
     p.add_argument('--insert', action='store_true', help='Enable VLM stage planning for the default tube-into-cup task')
     p.add_argument('--task', help='Task instruction; VLM chooses supported pick/insert stages')
     p.add_argument('--insertion-speed', type=float, help='Insertion cursor speed; defaults to --stick-speed')
-    p.add_argument('--insertion-geometry', help='Optional measured geometry JSON in workspace; default uses observed RGB-D keypoints')
     p.add_argument('--stick-speed', type=float, default=.01, metavar='MPS',
                    help='Joystick target progression in m/s (0 < MPS <= 0.14; default: 0.01); not a physical speed limit')
     p.add_argument('--bounds-min', type=float, nargs=3, metavar=('X', 'Y', 'Z'),

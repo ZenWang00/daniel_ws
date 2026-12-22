@@ -493,7 +493,10 @@ class VisionModels:
         # place the estimated opening between its old and current locations.
         return dict(frame_id=frame["frame_id"], captured_at=frame["captured_at"],
                     ids=self.ids.copy(), points=points, raw_points=points.copy(),
-                    visible=np.isfinite(points).all(axis=1), masks=masks)
+                    visible=np.isfinite(points).all(axis=1), masks=masks,
+                    # Whole silhouettes, 1.. in order of the selected mask IDs. Unlike
+                    # the masks they keep pixels whose depth is missing.
+                    labels=np.asarray(labels, dtype=np.uint8))
 
     @torch.inference_mode()
     def track(self, frame):

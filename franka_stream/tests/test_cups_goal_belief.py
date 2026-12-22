@@ -3,9 +3,7 @@ import numpy as np
 import pytest
 
 from cups.control import GoalBeliefCupControl
-from cups.insertion import InsertionControl
 from ReKepLab.ReKep.goal_belief import GoalBelief
-from test_cups_insertion import fixture
 
 ANCHORS = np.array([[0., 0.], [.3, 0.]])
 
@@ -48,24 +46,6 @@ def test_evidence_does_not_depend_on_step_size():
     for i in range(100):
         fine.update([.001*i, 0], [.001*(i+1), 0], far)
     np.testing.assert_allclose(fine.evidence, coarse.evidence, atol=1e-12)
-
-
-def test_insertion_belief_follows_the_cursor_and_holds_on_release():
-    c, _, _, _, pose = fixture(2)
-    c.step([0., 0.], .02, pose)
-    reference = GoalBelief(c.core.prior)
-    aim = c.mouths[1, :2]-c.core.u
-    stick = c.core.table_mapping.T @ (aim/np.linalg.norm(aim))
-    for _ in range(100):
-        before = c.core.u.copy()
-        pose = c.step(stick, .02, pose)['pose']
-        reference.update(before, c.core.u, c.mouths[:, :2])
-        np.testing.assert_allclose(c.beliefs, reference.belief, atol=1e-13)
-    assert c.selected == 1
-    held = c.beliefs
-    for _ in range(20):
-        c.step([0., 0.], .02, pose)
-    np.testing.assert_array_equal(c.beliefs, held)
 
 
 def test_grasp_steering_overturns_a_wrong_prior():
