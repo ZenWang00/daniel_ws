@@ -752,7 +752,10 @@ class Experiment:
                                'Generating fixed grasps for this attempt' if detection_sample is not None else
                                self.grasp_retry_message or 'B: waiting for fresh tracked RGB-D; holding position')
             self.control_trace.update(location='render')
-            self.show(frame, state)
+            # Cloud building and IK run on a Python thread that slows every drawing
+            # call down. The picture pauses for them so the holding target does not.
+            if detection_future is None and selection_future is None:
+                self.show(frame, state)
             self.camera.latest()  # Surface capture-thread errors even if rendering is disabled.
             time.sleep(max(0., period-(time.monotonic()-started)))
 

@@ -46,7 +46,7 @@ def grasp_segments(grasp):
 
 def render(frame, *, ids=(), points=None, grasps=(), confidence=None, selected=None,
            locked=None, phase='initializing', live=False, enabled=False, status='',
-           tracking_age=None, mapping=None, markers=(), segments=(),
+           tracking_age=None, mapping=None, markers=(), outlines=(),
            controls='Stick move | A capture | B refresh grasps | Q/Esc exit'):
     import cv2
     arrays = frame['arrays']
@@ -91,8 +91,11 @@ def render(frame, *, ids=(), points=None, grasps=(), confidence=None, selected=N
         if xy is not None and 0 <= xy[0] < w and 0 <= xy[1] < h:
             cv2.circle(image, xy, 6, c, -1, cv2.LINE_AA)
             text(f'#{identifier}', (xy[0]+8, xy[1]-8), c)
-    for a, b in segments:
-        line(a, b, (255, 220, 80), 2)
+    for outline in outlines:
+        # One OpenCV call per outline: each call can wait for a busy Python thread.
+        uv, valid = project(outline, k, t)
+        if valid.all() and np.all(np.abs(uv) < 1e5):
+            cv2.polylines(image, [np.round(uv).astype(np.int32)], False, (255, 220, 80), 2, cv2.LINE_AA)
     for label, point in markers:
         xy = pixel(point)
         if xy is not None and 0 <= xy[0] < w and 0 <= xy[1] < h:

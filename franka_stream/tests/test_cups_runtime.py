@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from unittest.mock import patch
 
 import numpy as np
@@ -71,6 +72,18 @@ class CameraGeometryTests(unittest.TestCase):
         image = render(frame, ids=list(range(5)), points=points, confidence=[.2]*5)
         self.assertEqual(image.shape, (480, 640, 3))
         self.assertGreater(np.count_nonzero(image), 500)
+
+    def test_an_outline_costs_one_drawing_call(self):
+        import cv2
+        k = np.array([[100, 0, 320], [0, 100, 240], [0, 0, 1.]])
+        frame = dict(arrays=dict(rgb=np.zeros((480, 640, 3), np.uint8), intrinsic=k, T_base_camera=np.eye(4)))
+        angle = np.linspace(0, 2*np.pi, 25)
+        ring = np.column_stack((.5*np.cos(angle), .5*np.sin(angle), np.ones(25)))
+        behind = ring*[1., 1., -1.]
+        with unittest.mock.patch.object(cv2, 'polylines', wraps=cv2.polylines) as drawn:
+            image = render(frame, outlines=[ring, behind])
+        self.assertEqual(drawn.call_count, 1)
+        self.assertTrue(image[240, 370].any() and image[190, 320].any())
 
 
 class GamepadGateTests(unittest.TestCase):

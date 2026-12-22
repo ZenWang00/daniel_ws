@@ -230,7 +230,9 @@ class EndToEndTests(unittest.TestCase):
                 if experiment.replan_requested_at is not None:
                     before = len(experiment.robot.commands)
                     hold = experiment.replan_hold_pose.copy()
+                    drawn = len(preview_frames)
                     time.sleep(.25)  # Longer than the live control watchdog.
+                    self.assertEqual(len(preview_frames), drawn)  # Drawing would wait for this thread.
                     cloud_heartbeats.append(len(experiment.robot.commands)-before)
                     for command in experiment.robot.commands[before:]:
                         np.testing.assert_allclose(command, hold)
@@ -256,7 +258,9 @@ class EndToEndTests(unittest.TestCase):
                     # Async B replanning keeps publishing the measured hold pose,
                     # including when candidate validation fails and retries.
                     before = len(experiment.robot.commands)
+                    drawn = len(preview_frames)
                     time.sleep(.08)
+                    self.assertEqual(len(preview_frames), drawn)
                     replan_heartbeats.append(len(experiment.robot.commands)-before)
                     for command in experiment.robot.commands[before:]:
                         np.testing.assert_allclose(command, experiment.replan_hold_pose)

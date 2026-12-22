@@ -300,21 +300,20 @@ class InsertionExperiment(Experiment):
     def display_state(self, state=None):
         value = super().display_state(state)
         # The measured shapes, so that a wrong one is visible before moving.
-        segments, markers = list(value.get('segments', ())), []
+        outlines, markers = [], []
         for name, track in self.cup_tracks.items():
             if track.value is not None:
                 angle = np.linspace(0., 2.*np.pi, 25)
-                ring = track.value['center']+track.value['radius_m']*np.column_stack(
-                    (np.cos(angle), np.sin(angle), np.zeros(25)))
-                segments += list(zip(ring[:-1], ring[1:]))
+                outlines.append(track.value['center']+track.value['radius_m']*np.column_stack(
+                    (np.cos(angle), np.sin(angle), np.zeros(25))))
                 markers.append((name+' opening', track.value['center']))
         ends = self.tube and (self.tube['tip'], self.tube['top'])
         if self.insertion is not None:
             ends = self.insertion.held_endpoints(self.pose_history[-1][1])
         if ends is not None:
-            segments.append(ends)
+            outlines.append(ends)
             markers += [('tube tip', ends[0]), ('tube top', ends[1])]
-        value.update(markers=markers, segments=segments)
+        value.update(markers=markers, outlines=outlines)
         if self.stage == 'grasp':
             if self.result.get('phase') == 'grasp_complete':
                 value['status'] = ('Grasp action finished; next VLM stage: insert' if 'insert' in self.plan_stages
