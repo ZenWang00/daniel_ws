@@ -313,10 +313,12 @@ FR3 校验检查实际工具变换、工作空间及两端 IK；它不宣称证�
 短日志包含 `result`（原始错误码）、`dt_s`（使用的控制步长）、`robot_time_s`、
 `fresh` 和 `target_age_s`；尚未收到目标时 `target_age_s=-1`。
 `result=-111` 是 Ruckig 同步计算失败，不能直接解释为 Franka 关节保护或网络断开。
-控制器现在用 `DurationDiscretization::Discrete` 将轨迹完成时间对齐控制周期，
-处理已离线复现的接近静止时同步计算数值失败；保留 `Time` 同步和原 v/a/j 限制。
-启动日志应出现 `synchronization=Time; duration_discretization=Discrete` 及编译时 Ruckig 版本。
-若再次计算失败，控制器仍停止；另由非实时日志回调保存 `Ruckig failure input` JSON，
+控制器每步先用 `Continuous` 计算；只有数值失败时，同一步内改用 `Discrete` 再算一次
+（`ruckig_policy.hpp`）。两种方式都保留 `Time` 同步和原 v/a/j 限制，目标不变。
+启动日志应出现 `duration_discretization=Continuous, then Discrete on a numerical failure`
+及编译时 Ruckig 版本；仍显示 `Discrete` 说明 M70q 还在运行旧版本。
+用到第二次计算时，日志会出现 `Ruckig: N steps used Discrete`，这是正常情况。
+两次都失败时控制器仍停止，短日志另有 `continuous_result` 和 `used_discrete`；另由非实时日志回调保存 `Ruckig failure input` JSON，
 包含完整数值输入、限制、模式、版本和采样时间，用于复现。未证明这能消除所有运动故障。
 
 LIVE 宿主启动器在运行前通过只读 SSH 保存 `m70q-baseline.json`，记录进程与日志文件身份/偏移；

@@ -109,9 +109,9 @@ class CartesianStreamController : public controller_interface::ControllerInterfa
       input_.max_acceleration[i] = node->get_parameter(rot ? ang[1] : lin[1]).as_double();
       input_.max_jerk[i] = node->get_parameter(rot ? ang[2] : lin[2]).as_double();
     }
-    configure_ruckig_timing(input_);
     RCLCPP_INFO(node->get_logger(),
-                "Ruckig build version=%s; synchronization=Time; duration_discretization=Discrete",
+                "Ruckig build version=%s; synchronization=Time; "
+                "duration_discretization=Continuous, then Discrete on a numerical failure",
                 FRANKA_STREAM_RUCKIG_VERSION);
 
     // Same collision thresholds as the official Franka example controllers.
@@ -160,6 +160,12 @@ class CartesianStreamController : public controller_interface::ControllerInterfa
       if (failure_mailbox_.take(failure)) {
         const auto record = failure_json(failure, FRANKA_STREAM_RUCKIG_VERSION);
         RCLCPP_ERROR(get_node()->get_logger(), "Ruckig failure input: %s", record.c_str());
+      }
+      const int fallbacks = discrete_steps_.exchange(0);
+      if (fallbacks > 0) {
+        RCLCPP_INFO(get_node()->get_logger(),
+                    "Ruckig: %d steps used Discrete after a Continuous numerical failure",
+                    fallbacks);
       }
       const int n = rejected_.exchange(0);
       if (n > 0) {
@@ -250,7 +256,11 @@ class CartesianStreamController : public controller_interface::ControllerInterfa
     input_.control_interface =
         fresh ? ruckig::ControlInterface::Position : ruckig::ControlInterface::Velocity;
     otg_.delta_time = dt;
-    const auto result = otg_.update(input_, output_);
+    const auto step = update_ruckig(otg_, input_, output_);
+    const auto result = step.result;
+    if (step.used_discrete) {
+      discrete_steps_++;
+    }
     if (result < 0) {
       // Fixed-size bounded copy only; JSON formatting runs in log_timer_, not update().
       const bool captured = failure_mailbox_.capture(
@@ -258,9 +268,11 @@ class CartesianStreamController : public controller_interface::ControllerInterfa
           {quat_.x(), quat_.y(), quat_.z(), quat_.w()},
           {target_quat_.x(), target_quat_.y(), target_quat_.z(), target_quat_.w()});
       RCLCPP_ERROR(get_node()->get_logger(),
-                   "Ruckig error: stopping; result=%d dt_s=%.9g robot_time_s=%.9g "
+                   "Ruckig error: stopping; result=%d continuous_result=%d used_discrete=%d "
+                   "dt_s=%.9g robot_time_s=%.9g "
                    "fresh=%d target_age_s=%.9g input_snapshot_queued=%d",
-                   static_cast<int>(result), dt, t, static_cast<int>(fresh), target_age,
+                   static_cast<int>(result), static_cast<int>(step.continuous_result),
+                   static_cast<int>(step.used_discrete), dt, t, static_cast<int>(fresh), target_age,
                    static_cast<int>(captured));
       return controller_interface::return_type::ERROR;
     }
@@ -312,6 +324,7 @@ class CartesianStreamController : public controller_interface::ControllerInterfa
   double target_time_ = -1.0, last_robot_time_ = 0.0;
   double timeout_ = 0.2, max_distance_ = 0.15, max_angle_ = 0.8;
   std::atomic<int> rejected_{0};
+  std::atomic<int> discrete_steps_{0};  // counted in update(), printed by log_timer_
 };
 
 }  // namespace franka_stream

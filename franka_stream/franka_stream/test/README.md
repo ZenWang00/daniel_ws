@@ -1,7 +1,7 @@
 # Native controller regressions
 
-`test_ruckig_policy.cpp` links the real Ruckig library and calls the same timing
-configuration helper as the controller. Its checks remain active in Release
+`test_ruckig_policy.cpp` links the real Ruckig library and calls the same
+`update_ruckig` step as the controller. Its checks remain active in Release
 builds (`NDEBUG` does not disable them). Run with the package's normal CMake/CTest
 tests, or without ROS from the repository root:
 
@@ -21,12 +21,30 @@ robot or run the ROS controller plugin.
 The near-stationary input comes from [upstream issue
 160](https://github.com/pantor/ruckig/issues/160), with the controller's existing
 limits, plus a translated input within its Cartesian workspace. Continuous Time
-synchronization returns `-111` for these valid inputs; the production Discrete
-duration policy succeeds. It constrains arrival time to a controller sample
-while retaining Time synchronization and the existing limits. It does not snap
-positions or derivatives, retry a failed live command, or suppress errors.
+synchronization returns `-111` for these valid inputs; Discrete succeeds. The
+opposite also happens: `test_station_failure` holds the exact input recorded on
+M70q in session `ie5ulf80` (2026-12-22), where Discrete returns `-111` because one
+axis needs 3.99999997 ms and is asked for exactly four samples.
 
-Validated on 2026-12-20 with GCC 13.3, `-O2 -DNDEBUG`, and these source pins:
+The production step therefore calculates with Continuous and, only after a
+numerical failure, repeats the same step with Discrete. Targets, Time
+synchronization and the limits are identical in both. It does not snap positions
+or derivatives; when both fail, or the input is invalid, the controller stops.
+
+`test_turn_then_hold` replays the sequence that stopped the station: targets that
+turn or move, then stay fixed while the reference settles. The number of stops is
+the optional argument (default 1000; about 4 ms each).
+
+Results on 2026-12-22 with Ruckig 0.9.2, 3000 turns at 0.3 rad/s followed by a hold:
+
+| Calculation | Controller faults |
+| --- | --- |
+| Discrete only (previous) | 77 |
+| Continuous only | 9 |
+| Discrete, then Continuous | 6 |
+| Continuous, then Discrete (current) | 0 |
+
+The table below is from 2026-12-20, for the upstream input only. It was validated with GCC 13.3, `-O2 -DNDEBUG`, and these source pins:
 
 | Ruckig version | Commit | Continuous reproduction | Discrete regression |
 | --- | --- | --- | --- |
@@ -47,5 +65,4 @@ streams, variable time steps, timeout braking, finite outputs and the unchanged
 per-coordinate velocity, acceleration and sampled jerk limits. Invalid limits
 still fail. These are Cartesian numerical tests, not a proof of FR3 joint limits,
 collision avoidance, physical angular dynamics or hardware operation. The
-reported station `-111` did not include full Ruckig input vectors, so this
-reproduction establishes a failure class, not its exact hardware trigger.
+numbers above count simulated stops; they are not a failure rate of the real robot.
