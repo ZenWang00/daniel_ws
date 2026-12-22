@@ -336,7 +336,8 @@ class InsertionExperiment(Experiment):
                               control_time_s=now, paired_robot_received_at=paired[0]))
             self.last_target_frame = sample['frame']['frame_id']
         stick = state['stick'] if state['enabled'] else [0., 0.]
-        result = self.insertion.step(stick, period, snapshot['pose'], now=now, **kwargs)
+        result = self.insertion.step(stick, period, snapshot['pose'], now=now, joints=snapshot['q'],
+                                     flange_to_ee=snapshot['F_T_EE'], **kwargs)
         if result.get('frame_consumed'):
             packet = result['observation']
             flower = packet['flowers']['tube_01']

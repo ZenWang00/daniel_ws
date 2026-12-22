@@ -15,7 +15,9 @@ from scipy.spatial.transform import Rotation
 _ROOT = str(Path(__file__).resolve().parents[2])
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
+from ReKepLab.ReKep.tulip_control import LOCK_ALPHA, alpha
 from ReKepLab.ReKep.tulip_rgbd_control import MAX_FRAME_AGE, RGBDTulipControl
+from .hand_turn import turn_step
 
 DEFAULT_INSERTION_SPEED = .005
 # Transit height: the upright tip above the highest opening (baseline .085 m).
@@ -568,7 +570,23 @@ class InsertionControl:
             return 'Tube upright at transit height; center stick, then steer'
         return 'Automatic turn to upright; B stops'
 
-    def step(self, stick, dt, measured_pose, *, now=None, points=None, ids=None, frame_metadata=None, paired_pose=None):
+    def _turn_hand(self, stick, dt, joints, flange_to_ee):
+        """Turn the hand about the upright tube while steering far from every opening.
+
+        The tube locks only its own axis. The turn fades out and stays fixed
+        once insertion begins, and it stops with the stick.
+        """
+        core = self.core
+        if core.phase != 'transit' or core.hold_reason is not None:
+            return
+        distance = core.stick_speed_mps*dt*min(1., np.linalg.norm(np.clip(stick, -1., 1.)))
+        nearest = np.linalg.norm(core.u-self.mouths[:, :2], axis=1).min()
+        distance *= max(0., 1.-alpha(nearest)/LOCK_ALPHA)
+        if distance:
+            core.yaw_offsets_deg += np.degrees(turn_step(joints, flange_to_ee, self.local_ends[0], distance))
+
+    def step(self, stick, dt, measured_pose, *, now=None, points=None, ids=None, frame_metadata=None, paired_pose=None,
+             joints=None, flange_to_ee=None):
         measured = _pose(measured_pose)
         stick = np.asarray(stick, dtype=float)
         if stick.shape != (2,) or not np.isfinite(stick).all() or not np.isfinite(dt) or not 0. < dt <= .1:
@@ -598,6 +616,8 @@ class InsertionControl:
                         ready_finished=self.ready_stage is None,
                         motion_clock_policy='bounded_measured_wrist_servo_ticks_no_catchup')
         self.core.step_attached(packet, measured, stick, dt)
+        if joints is not None:
+            self._turn_hand(stick, dt, joints, flange_to_ee)
         target = self.core.tip_command
         return dict(pose=self.pose, phase=self.core.phase, selected=self.selected, confidence=self.beliefs,
                     confidence_source='eq2_vlm_prior_proximity_progress',

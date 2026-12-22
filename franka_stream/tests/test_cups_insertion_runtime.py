@@ -19,7 +19,7 @@ POSE = np.array([.4, 0., .25, 0., 0., 0., 1.])
 def snapshot(stamp=100., pose=None):
     # No width/contact/object-identity evidence is needed to judge the grasp.
     return dict(pose=POSE.copy() if pose is None else np.asarray(pose).copy(),
-                age=.001, received_at=stamp)
+                age=.001, received_at=stamp, F_T_EE=np.eye(4), q=np.array([0., 0., 0., -1.6, 0., 1.6, 0.]))
 
 
 def input_state():
@@ -519,7 +519,8 @@ def test_carry_forwards_only_new_frame_with_nearest_measured_pose_and_no_a(exper
     calls = exp.insertion.step.call_args_list
     assert calls[0].kwargs['frame_metadata']['frame_id'] == 11
     assert calls[0].kwargs['frame_metadata']['paired_robot_received_at'] == 100.105
-    assert set(calls[1].kwargs) == {'now'}
+    assert set(calls[1].kwargs) == {'now', 'joints', 'flange_to_ee'}
+    np.testing.assert_array_equal(calls[1].kwargs['joints'], snapshot()['q'])
     assert first['gripper'] is None and second['gripper'] is None
     exp.future.assert_not_called()
 
