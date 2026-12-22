@@ -2,6 +2,11 @@
 
 日期：2026-12-18。算法基线：`master-thesis-workspace@7f1d398d5dffbc2bec3932f290ef6993c5c8617e`。
 
+## 2026-12-22：少走的距离由 2 cm 改为 1 cm
+
+按用户要求，`CLOSE_BACKOFF_M` 由 0.02 改为 0.01：手比之前再多伸进 1 cm，最后一段由 5 cm 变为 6 cm。
+其他不变。只做了离线测试，未运动机器人。
+
 ## 2026-12-22：Ruckig 先用 Continuous，数值失败再用 Discrete
 
 `session-ie5ulf80` 在自动扶正停稳时返回 `-111`，控制器停用；`session-ud22z85z` 是同一错误。
