@@ -121,6 +121,30 @@ def locate_rim(keys, current, layout, prior_reference, frame_reference, sigma):
     return center, reference, visible
 
 
+def seat_in_pads(points, tip, top, pads, jaw):
+    """Move a tube observed before closing to where the closed flat pads hold it.
+
+    Parallel pads turn a tube until it lies flat against both and center it
+    between them. Only its direction along ``jaw`` is corrected; its turn within
+    the pad plane and the held place along the tube stay as observed.
+    ``pads`` is the point between the fingertips and ``jaw`` the closing axis.
+    """
+    points, tip, top = (np.asarray(value, dtype=float) for value in (points, tip, top))
+    jaw = np.asarray(jaw, dtype=float)/np.linalg.norm(jaw)
+    axis = (top-tip)/np.linalg.norm(top-tip)
+    along = float(axis @ jaw)
+    flat = axis-along*jaw
+    size = np.linalg.norm(flat)
+    if size < 1e-6:  # Held end-on: the pads do not define a direction.
+        return points.copy()
+    pivot = tip+((pads-tip) @ axis)*axis
+    # Shortest turn from the observed axis onto the pad plane.
+    turn = np.cross(axis, flat/size)
+    if np.linalg.norm(turn) > 0.:
+        turn *= np.arctan2(abs(along), size)/np.linalg.norm(turn)
+    return pivot-((pivot-pads) @ jaw)*jaw+Rotation.from_rotvec(turn).apply(points-pivot)
+
+
 def _tube_bindings(tube):
     tip = tube.get('tip_keypoint_id')
     top = tube.get('top_keypoint_id')

@@ -5,7 +5,11 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from cups.insertion import CONTROLLER, InsertionControl, build_scene
+from cups.insertion import CONTROLLER, InsertionControl, build_scene, seat_in_pads
+
+
+# Measured wrist (= fingertip frame) when the hand closed in session ie5ulf80.
+IE5_CLOSURE = [0.2118598073720932, -0.6192244291305542, 0.08556671440601349, 0.8629562416895207, 0.1664452712028541, -0.47647232708455767, -0.0240128745870306]
 
 
 def observations(count=2, floors=True):
@@ -563,3 +567,37 @@ def test_floor_cache_rejects_invalid_rim_layout(change):
     item['rim_layout'] = layout.tolist()
     with pytest.raises(ValueError, match='invalid same-ID rim layout'):
         InsertionControl(scene, [0, -.7, .02], [.85, .7, .9])
+
+
+def test_closed_pads_reproduce_the_tube_turn_seen_in_session_ie5ulf80():
+    pose = np.array(IE5_CLOSURE)
+    wrist = Rotation.from_quat(pose[3:])
+    ends = np.array([[.3902999758720398, -.5787250995635986, -.0018752515316009521],
+                     [.04283100366592407, -.6365042924880981, .16440236568450928]])
+    seated = seat_in_pads(ends, *ends, pose[:3], wrist.apply([0., 1., 0.]))
+    # Attachment measured by the camera while the closed hand carried the tube.
+    seen = np.array([[.1868622411939394, -.017065307352433418, -.11160610438411014],
+                     [-.1596374788047054, .007201795402292391, .11381228858057073]])
+
+    def error(world):
+        a, b = (np.diff(x, axis=0)[0] for x in (wrist.inv().apply(world-pose[:3]), seen))
+        return np.degrees(np.arccos(a @ b/np.linalg.norm(a)/np.linalg.norm(b)))
+    assert error(ends) == pytest.approx(13.8, abs=.1)
+    assert error(seated) == pytest.approx(3.4, abs=.1)
+
+
+@pytest.mark.parametrize('tilt', [0., 10., 40.])
+def test_pads_change_only_the_direction_and_offset_along_the_jaw(tilt):
+    turn = Rotation.from_euler('xz', [tilt, 25.], degrees=True)
+    jaw, pads = turn.apply([0., 1., 0.]), np.array([.3, 0., .2])
+    ends = np.array([[.31, .01, .02], [.31, .01, .30]])
+    seated = seat_in_pads(ends, *ends, pads, jaw)
+    np.testing.assert_allclose((seated-pads) @ jaw, 0., atol=1e-12)
+    assert np.linalg.norm(seated[1]-seated[0]) == pytest.approx(.28)
+    # Already flat and centered: closing again changes nothing.
+    np.testing.assert_allclose(seat_in_pads(seated, *seated, pads, jaw), seated, atol=1e-12)
+
+
+def test_tube_held_end_on_keeps_its_observed_direction():
+    ends = np.array([[.3, -.1, .2], [.3, .1, .2]])
+    np.testing.assert_array_equal(seat_in_pads(ends, *ends, np.array([.3, 0., .2]), [0., 1., 0.]), ends)

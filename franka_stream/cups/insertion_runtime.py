@@ -10,8 +10,9 @@ from scipy.spatial.transform import Rotation
 from .run import Experiment, observation
 from .input import InputGate
 from .ipc import atomic_json
-from .insertion import build_scene, InsertionControl, locate_rim
+from .insertion import build_scene, InsertionControl, locate_rim, seat_in_pads
 from .insertion_semantic import TASK, select_insertion_roles
+from .kinematics import matrix
 
 
 class InsertionExperiment(Experiment):
@@ -248,14 +249,27 @@ class InsertionExperiment(Experiment):
                       event='insertion_handoff_started',
                       grasp_verification='operator_judges_no_automatic_empty_check',
                       robot_gripper_command_sent=False)
-        # The world-frame tube estimate is carried up to closure under the
-        # stationary-object assumption; build_scene derives local ends at closure.
+        # The tube is stationary until the hand closes. Closing then turns it flat
+        # against the pads, so its direction comes from the measured closed hand,
+        # not from the last image before it. Endpoints seen later replace this.
         points = self.pregrasp_points.copy()
+        seating = None
         if self.tube_reference['source'] == 'held_fk_at_replan':
             wrist = np.asarray(snapshot['pose'])
             ends = wrist[:3] + Rotation.from_quat(wrist[3:]).apply(self.tube_reference['ends_in_ee_m'])
             for key, xyz in zip(self.tube_end_ids, ends):
                 points[self.tracking_ids.index(key)] = xyz
+        else:
+            tool = self.grasps[0]['validation']  # The same hand geometry for every grasp.
+            hand = matrix(snapshot['pose']) @ np.linalg.inv(matrix(tool['F_T_EE'])) @ matrix(tool['F_T_TCP'])
+            rows = [self.tracking_ids.index(key) for role, key in self.roles['tube'].items()
+                    if role.endswith('_keypoint_id') and key is not None]
+            end_rows = [self.tracking_ids.index(key) for key in self.tube_end_ids]
+            tip, top = before = points[end_rows]
+            points[rows] = seat_in_pads(points[rows], tip, top, hand[:3, 3], hand[:3, 1])
+            seating = dict(ends_before_closing_m=before.tolist(), turned_by_closing_deg=float(np.degrees(
+                np.arcsin(min(1., abs((top-tip) @ hand[:3, 1])/np.linalg.norm(top-tip))))),
+                source='flat_parallel_pads_at_measured_closure_pose', measured=False)
         scene = build_scene(self.roles, self.tracking_ids, points,
                             snapshot['pose'], self.full_sample['frame']['arrays']['T_base_camera'][:3, 0],
                             self.geometry, handoff_cup_references=self.cup_references)
@@ -268,7 +282,7 @@ class InsertionExperiment(Experiment):
                      paired_robot_received_at=stamp, confirmed_at=self.insertion_requested_at,
                      insertion_speed_m_s=self.insertion_speed,
                      tube_reference=self.tube_reference, cup_references=self.cup_references.copy(),
-                     handoff_anchor_source=source,
+                     handoff_anchor_source=source, tube_seating=seating,
                      handoff_trigger='gripper_action_finished_no_grasp_classification',
                      physical_grasp_validated=False)
         self.insertion = InsertionControl(scene, self.bounds_min, self.bounds_max, self.insertion_speed,
@@ -276,7 +290,7 @@ class InsertionExperiment(Experiment):
         atomic_json(self.directory/f'insertion-handoff-{self.handoff_count}.json', scene)
         self.log('insertion_geometry_ready', frame_id=scene['frame_id'],
                  closure_robot_received_at=stamp, handoff=self.handoff_count,
-                 cup_count=len(scene['cups']), source=scene['handoff_anchor_source'],
+                 cup_count=len(scene['cups']), source=scene['handoff_anchor_source'], tube_seating=seating,
                  robot_gripper_command_sent=False)
         self.stage = 'carry'
         self.controller.phase = self.insertion.core.phase
@@ -284,6 +298,8 @@ class InsertionExperiment(Experiment):
         self.last_insertion_evidence_key = None
         self.pad.gate = InputGate()
         self.insertion_message = 'Automatic lift, then upright; stick is ignored until it finishes; B stops and recomputes grasps.'
+        if seating is not None:
+            self.insertion_message += f" Closing turned the tube by about {seating['turned_by_closing_deg']:.0f} deg."
         self.announce(self.insertion_message, event='insertion_started',
                       handoff=self.handoff_count, robot_gripper_command_sent=False)
 

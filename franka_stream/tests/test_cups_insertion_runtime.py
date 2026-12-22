@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
+from scipy.spatial.transform import Rotation
 
 from cups.control import Controller
 from cups.insertion_runtime import InsertionExperiment
@@ -56,7 +57,8 @@ def experiment(tmp_path):
     exp.sample = dict(frame=exp.full_sample['frame'], points=exp.full_sample['points'][:1],
                       masks=exp.full_sample['masks'][:1])
     exp.grasps = [dict(keypoint_index=2, pregrasp_pose_world=[.33, 0., .25, 0., 0., 0., 1.],
-                       close_pose_world=POSE.tolist(), width_m=.03)]
+                       close_pose_world=POSE.tolist(), width_m=.03,
+                       validation=dict(F_T_EE=np.eye(4).tolist(), F_T_TCP=np.eye(4).tolist()))]
     exp.controller = Controller(exp.grasps, exp.weights, [1., 0., 0.])
     exp.controller.hold_pose = POSE.copy()
     exp.controller.phase = 'closing'
@@ -292,6 +294,45 @@ def test_handoff_binds_cached_world_geometry_at_measured_close_and_holds_first_t
     assert exp.handoff_count == 1 and exp.stage == 'carry'
     assert not exp.pad.gate.update([1,0], False, False)['enabled']
     exp.robot.gripper_start.assert_not_called()
+
+
+def test_upright_tube_twisted_by_slanted_jaws_is_stood_up_from_its_closed_direction(experiment):
+    exp = experiment
+    closure = POSE.copy()
+    closure[3:] = Rotation.from_euler('x', 40., degrees=True).as_quat()  # jaw axis 40 deg above horizontal
+    close_gripper(exp, closure)
+    jaw = Rotation.from_quat(closure[3:]).apply([0., 1., 0.])
+    tip, top = exp.insertion.held_endpoints(closure)
+    axis = (top-tip)/np.linalg.norm(top-tip)
+    assert abs(axis @ jaw) < 1e-9 and np.linalg.norm(top-tip) == pytest.approx(.2)
+    assert np.degrees(np.arccos(axis[2])) == pytest.approx(40.)
+    seating = exp.insertion.scene['tube_seating']
+    assert seating['turned_by_closing_deg'] == pytest.approx(40.) and seating['measured'] is False
+    np.testing.assert_allclose(seating['ends_before_closing_m'], [[.4, 0., .15], [.4, 0., .35]])
+    pose, now = closure, 100.
+    for _ in range(3000):
+        now += .02
+        with patch('cups.insertion_runtime.time.monotonic', return_value=now):
+            pose = exp.compute_target(input_state(), snapshot(now, pose), None, .02)['pose']
+        if exp.insertion.ready_stage is None:
+            break
+    assert exp.insertion.ready_stage is None
+    tip, top = exp.insertion.held_endpoints(pose)
+    assert (top-tip)[2]/np.linalg.norm(top-tip) > np.cos(np.deg2rad(.6))
+    assert (Rotation.from_quat(pose[3:])*Rotation.from_quat(closure[3:]).inv()).magnitude() == pytest.approx(np.deg2rad(40.), abs=.01)
+
+
+def test_endpoints_seen_after_closing_replace_the_pad_estimate(experiment):
+    exp = experiment
+    closure = POSE.copy()
+    closure[3:] = Rotation.from_euler('x', 40., degrees=True).as_quat()
+    close_gripper(exp, closure)
+    seen = bound_sample(11, 100.02)
+    seen['raw_points'][1:3] = [[.4, .05, .34], [.4, -.05, .16]]
+    tracked(exp, seen)
+    with patch('cups.insertion_runtime.time.monotonic', return_value=100.04):
+        exp.compute_target(input_state(), snapshot(100.02, closure), None, .02)
+    np.testing.assert_allclose(exp.insertion.held_endpoints(closure), [[.4, -.05, .16], [.4, .05, .34]], atol=1e-9)
 
 
 def test_pregrasp_keeps_last_independent_tube_and_cup_references(experiment):
