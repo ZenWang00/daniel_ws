@@ -18,6 +18,14 @@ if _ROOT not in sys.path:
 from ReKepLab.ReKep.tulip_rgbd_control import MAX_FRAME_AGE, RGBDTulipControl
 
 DEFAULT_INSERTION_SPEED = .005
+# Transit height: the upright tip above the highest opening (baseline .085 m).
+TRANSIT_MARGIN_M = .05
+# After the hand closes: raise vertically to transit height, then stand the tube up.
+READY_LIFT_SPEED = .01
+READY_TURN_SPEED = .3
+# The command waits while the measured wrist trails it by more than this.
+READY_LEAD_M, READY_LEAD_RAD = .008, .06
+READY_POSITION_TOLERANCE_M, READY_ANGLE_TOLERANCE_RAD = .005, np.deg2rad(2.)
 SOURCE_COMMIT = "7f1d398"
 CONTROLLER = "ReKepLab/ReKep/tulip_rgbd_control.py:RGBDTulipControl"
 
@@ -215,6 +223,17 @@ def build_scene(roles, ids, points, measured_pose, camera_right, geometry=None, 
                 geometry=geometry)
 
 
+def _stand_up(rotation, local_ends):
+    """Shortest world rotation that brings the tip-to-top axis to world up."""
+    axis = rotation.apply(local_ends[1]-local_ends[0])
+    axis /= np.linalg.norm(axis)
+    turn = np.cross(axis, [0., 0., 1.])
+    size = np.linalg.norm(turn)
+    if size < 1e-9:
+        return np.zeros(3) if axis[2] > 0. else np.array([np.pi, 0., 0.])
+    return turn/size*np.arctan2(size, axis[2])
+
+
 def _pose_error(measured, target):
     return (float(np.linalg.norm(measured[:3]-target[:3])),
             float((Rotation.from_quat(measured[3:])*Rotation.from_quat(target[3:]).inv()).magnitude()))
@@ -222,7 +241,10 @@ def _pose_error(measured, target):
 
 class InsertionControl:
     """Supply real-frame packets to RGBDTulipControl without a second control policy."""
-    def __init__(self, scene, lower, upper, speed=DEFAULT_INSERTION_SPEED):
+    def __init__(self, scene, lower, upper, speed=DEFAULT_INSERTION_SPEED, *, auto_ready=False):
+        # auto_ready raises and stands up the held tube before the stick takes over.
+        self.ready_stage = 'lift' if auto_ready else None
+        self._upper_z = float(upper[2])
         if scene.get('controller') != CONTROLLER:
             raise ValueError('Insertion scene must identify the original planned RGB-D controller')
         if not np.isfinite(speed) or not 0. < speed <= .14:
@@ -264,7 +286,8 @@ class InsertionControl:
             held_color='tube_01', vase_ids=[cup['object_name'] for cup in scene['cups']],
             wait_for_reacquisition=True, manual_occlusion=True, stick_speed_mps=float(speed),
             start_from_support=False, check_grasp=False, yaw_offsets_deg=np.zeros(len(self.mouths)),
-            require_observed_floor=True, allow_frame_gaps=True, min_axis_length_m=1e-8)
+            require_observed_floor=True, allow_frame_gaps=True, min_axis_length_m=1e-8,
+            paper_goal_belief=True, transit_margin_m=TRANSIT_MARGIN_M)
         self._load_observed_floor_cache(scene)
         # A floor directly observed in the handoff frame supersedes older
         # observations. A numeric inner-depth override is never an RGB-D cache.
@@ -487,6 +510,40 @@ class InsertionControl:
             packet['vases'][name] = dict(rim=rim, floor=floor, semantic_role_verified=False)
         return packet
 
+    def _get_ready(self, measured, dt):
+        """Advance the automatic lift or turn; the wrist never moves sideways.
+
+        The lift ends where the upright tip will sit at transit height, so the
+        turn in place cannot swing the tip below it. The cursor starts at the
+        upright tip afterwards, because the core initializes on its first step.
+        """
+        command = self.core.pose
+        rotation = Rotation.from_quat(command[3:])
+        turn = _stand_up(rotation, self.local_ends)
+        lag, lag_angle = _pose_error(measured, command)
+        following = lag <= READY_LEAD_M and lag_angle <= READY_LEAD_RAD
+        if self.ready_stage == 'lift':
+            tip_offset = (Rotation.from_rotvec(turn)*rotation).apply(self.local_ends[0])[2]
+            goal = self.mouths[:, 2].max()+TRANSIT_MARGIN_M-tip_offset
+            if goal > self._upper_z:
+                return 'Transit height is outside the workspace; holding. B recomputes grasps'
+            remaining = goal-command[2]
+            if remaining > 1e-6:
+                if following:
+                    command[2] += min(remaining, READY_LIFT_SPEED*dt)
+            elif lag <= READY_POSITION_TOLERANCE_M:
+                self.ready_stage = 'upright'
+            return 'Automatic lift to transit height; B stops'
+        angle = np.linalg.norm(turn)
+        if angle > 1e-4:
+            if following:
+                step = Rotation.from_rotvec(turn*min(1., READY_TURN_SPEED*dt/angle))
+                command[3:] = (step*rotation).as_quat()
+        if angle <= np.deg2rad(.5) and lag <= READY_POSITION_TOLERANCE_M and lag_angle <= READY_ANGLE_TOLERANCE_RAD:
+            self.ready_stage = None
+            return 'Tube upright at transit height; center stick, then steer'
+        return 'Automatic turn to upright; B stops'
+
     def step(self, stick, dt, measured_pose, *, now=None, points=None, ids=None, frame_metadata=None, paired_pose=None):
         measured = _pose(measured_pose)
         stick = np.asarray(stick, dtype=float)
@@ -507,10 +564,19 @@ class InsertionControl:
                 warning = str(exc)
         packet = self._packet(measured, now, update)
         self.last_packet = packet
+        if self.ready_stage is not None:
+            note = self._get_ready(measured, dt)
+            return dict(pose=self.pose, phase=self.ready_stage or self.core.phase, selected=None,
+                        confidence=self.beliefs, confidence_source='eq2_vlm_prior_proximity_progress',
+                        gripper=None, warning=warning or note, tip_command=None, geometry_cached=True,
+                        guidance_source='automatic', controller_status='AUTOMATIC', controller_result=None,
+                        observation=packet, frame_consumed=update is not None,
+                        ready_finished=self.ready_stage is None,
+                        motion_clock_policy='bounded_measured_wrist_servo_ticks_no_catchup')
         self.core.step_attached(packet, measured, stick, dt)
         target = self.core.tip_command
         return dict(pose=self.pose, phase=self.core.phase, selected=self.selected, confidence=self.beliefs,
-                    confidence_source='original_vlm_prior_and_projected_distance',
+                    confidence_source='eq2_vlm_prior_proximity_progress',
                     gripper=None, warning=warning or self.core.hold_reason or self.core.reason,
                     tip_command=None if target is None else target.copy(),
                     geometry_cached=not packet['flowers']['tube_01']['visible_extent_valid']

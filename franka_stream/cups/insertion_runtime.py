@@ -271,7 +271,8 @@ class InsertionExperiment(Experiment):
                      handoff_anchor_source=source,
                      handoff_trigger='gripper_action_finished_no_grasp_classification',
                      physical_grasp_validated=False)
-        self.insertion = InsertionControl(scene, self.bounds_min, self.bounds_max, self.insertion_speed)
+        self.insertion = InsertionControl(scene, self.bounds_min, self.bounds_max, self.insertion_speed,
+                                          auto_ready=True)
         atomic_json(self.directory/f'insertion-handoff-{self.handoff_count}.json', scene)
         self.log('insertion_geometry_ready', frame_id=scene['frame_id'],
                  closure_robot_received_at=stamp, handoff=self.handoff_count,
@@ -282,7 +283,7 @@ class InsertionExperiment(Experiment):
         self.last_target_frame = self.full_sample['frame']['frame_id']
         self.last_insertion_evidence_key = None
         self.pad.gate = InputGate()
-        self.insertion_message = 'Carry ready: center stick, then steer; B recomputes grasps; gripper remains closed.'
+        self.insertion_message = 'Automatic lift, then upright; stick is ignored until it finishes; B stops and recomputes grasps.'
         self.announce(self.insertion_message, event='insertion_started',
                       handoff=self.handoff_count, robot_gripper_command_sent=False)
 
@@ -344,6 +345,10 @@ class InsertionExperiment(Experiment):
                      confidence=result.get('confidence'), selected=result.get('selected'),
                      physical_grasp_validated=False, physical_insertion_validated=False)
             self.last_insertion_evidence_key = evidence_key
+        if result.get('ready_finished'):
+            # A stick held during the automatic motion must be centered first.
+            self.pad.gate = InputGate()
+            self.log('carry_ready', pose=result['pose'], physical_grasp_validated=False)
         self.controller.phase = result['phase']
         self.insertion_message = result.get('warning') or 'Steer to cup; release stick to hold; B recomputes grasps'
         return dict(result, error=None, event=None, capture_state=None, locked=None)

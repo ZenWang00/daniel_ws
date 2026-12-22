@@ -498,3 +498,22 @@ def test_keypoint_height_limit_never_lowers_commanded_pose_limit(experiment, tmp
         else:
             with pytest.raises(ValueError, match='Keypoint minimum Z'):
                 InsertionExperiment(args)
+
+
+def test_handoff_starts_automatic_lift_and_b_stops_it_without_gripper_command(experiment):
+    exp = experiment
+    with patch('cups.insertion_runtime.time.monotonic', return_value=100.):
+        exp.compute_target(input_state(), snapshot(), dict(status='succeeded', error=''), .02)
+    assert exp.insertion.ready_stage == 'lift'
+    pose = POSE.copy()
+    for i in range(1, 6):
+        with patch('cups.insertion_runtime.time.monotonic', return_value=100.+.02*i):
+            result = exp.compute_target(dict(input_state(), stick=np.ones(2)), snapshot(100.+.02*i, pose), None, .02)
+        assert result['phase'] == 'lift' and result['gripper'] is None
+        pose = result['pose']
+    assert pose[2] > POSE[2]
+    np.testing.assert_allclose(pose[:2], POSE[:2])
+    assert exp.request_replan(snapshot(101., pose), dict(status='succeeded', error=''))
+    assert exp.stage == 'grasp' and exp.insertion is None
+    np.testing.assert_allclose(exp.replan_hold_pose, pose)
+    exp.robot.gripper_start.assert_not_called()

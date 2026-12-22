@@ -8,7 +8,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "franka_stream"))
-from cups.control import Controller, CupPairControl
+from cups.control import Controller, CupPairControl, GoalBeliefCupControl
 from ReKepLab.ReKep.grasp_capture import CaptureRoute
 
 
@@ -79,9 +79,9 @@ def test_invalid_stick_speed_rejected(speed):
 def test_lower_speed_retains_original_core_equations_with_configured_parameter():
     gs = [grasp(close=(.37, .1*i, .3), key=i) for i in range(3)]
     c = Controller(gs, [.5, .3, .2], [1, 0, 0], stick_speed=.01)
-    expected = CupPairControl([g['pregrasp_pose_world'] for g in gs],
-                             [g['close_pose_world'] for g in gs], [.5, .3, .2],
-                             [1, 0, 0], approach_speed=.01)
+    expected = GoalBeliefCupControl([g['pregrasp_pose_world'] for g in gs],
+                                   [g['close_pose_world'] for g in gs], [.5, .3, .2],
+                                   [1, 0, 0], approach_speed=.01)
     measured = np.array([.2, -.1, .4, 0., 0., 0., 1.])
     # Include partial progress, a stalled arm, release, and direction reversal.
     for index, stick in enumerate([[0., 0.], [1., 0.], [1., 0.], [0., 0.], [-1., 0.], [.3, .7]]):

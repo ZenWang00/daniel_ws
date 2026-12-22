@@ -15,6 +15,7 @@ _ROOT = str(Path(__file__).resolve().parents[2])
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 from ReKepLab.ReKep.cup_pair_control import CupPairControl
+from ReKepLab.ReKep.goal_belief import GoalBelief
 from ReKepLab.ReKep.grasp_capture import ANGLE_TOLERANCE_RAD, CaptureRoute, assess_capture
 
 
@@ -97,6 +98,32 @@ class SteadyCaptureRoute(CaptureRoute):
         return self.grasp.copy(), bool(at_grasp and aligned)
 
 
+class GoalBeliefCupControl(CupPairControl):
+    """The upstream approach motion with targets scored by Eq. (2) of the paper.
+
+    Travel is measured from the TCP plus this tick's command, so a lagging arm
+    cannot build up a fictitious position. Released sticks freeze the belief.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.goal_belief = GoalBelief(self.weights)
+        self._commanded_move = None
+
+    def step(self, u, measured_ee_pose, dt):
+        stick, start = np.asarray(u, dtype=float), np.asarray(measured_ee_pose, dtype=float)[:2]
+        move = self.table_mapping @ (stick / max(1., np.linalg.norm(stick))) * self.approach_speed * dt
+        self._commanded_move = (start, start + move)
+        return super().step(u, measured_ee_pose, dt)
+
+    def _confidence_update(self, next_distances):
+        self.confidence = self.goal_belief.update(*self._commanded_move, self.close[:, :2])
+        best = int(self.confidence.argmax())
+        if (self.current_index is None or
+                self.confidence[best] - self.confidence[self.current_index] > self.switch_margin):
+            self.current_index = best
+
+
 class Controller:
     def __init__(self, grasps, weights, camera_right, period=.02, *, clock=time.monotonic,
                  ensure_open=False, stick_speed=DEFAULT_STICK_SPEED):
@@ -124,7 +151,7 @@ class Controller:
         if len(grasps) != len(self.weights):
             raise ValueError("Every grasp must have one semantic weight")
         self.grasps = list(grasps)
-        self.core = CupPairControl(
+        self.core = GoalBeliefCupControl(
             [g["pregrasp_pose_world"] for g in grasps],
             [g["close_pose_world"] for g in grasps], self.weights, self.camera_right,
             approach_speed=self.stick_speed, capture_speed=CAPTURE_SPEED)

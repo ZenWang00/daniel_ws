@@ -10,9 +10,11 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 if __package__:
+    from .goal_belief import GoalBelief
     from .point_anchored_control import vector
     from .tulip_control import PLANNED_STICK_SPEED_MPS, _stem_rotation, alpha, beta
 else:
+    from goal_belief import GoalBelief
     from point_anchored_control import vector
     from tulip_control import PLANNED_STICK_SPEED_MPS, _stem_rotation, alpha, beta
 
@@ -124,7 +126,8 @@ class RGBDTulipControl:
     def __init__(self, previous_command, camera_right_world, workspace, vase_weights, only_pickup=False, *,
                  held_color, wait_for_reacquisition=False, manual_occlusion=False, stick_speed_mps=PLANNED_STICK_SPEED_MPS,
                  vase_ids=None, start_from_support=True, check_grasp=True, yaw_offsets_deg=None,
-                 require_observed_floor=False, allow_frame_gaps=False, min_axis_length_m=.02):
+                 require_observed_floor=False, allow_frame_gaps=False, min_axis_length_m=.02,
+                 paper_goal_belief=False, transit_margin_m=.085):
         if not isinstance(held_color, str) or not held_color:
             raise ValueError("Expected the selected held-object identity")
         self.held_color = held_color
@@ -139,6 +142,11 @@ class RGBDTulipControl:
         if not np.isfinite(min_axis_length_m) or min_axis_length_m <= 0.:
             raise ValueError("Expected a positive finite axis-length threshold")
         self.min_axis_length_m = float(min_axis_length_m)
+        # Transit height z0 is the highest opening plus this margin. It must stay
+        # above the clearance that releases a target after withdrawal.
+        if not np.isfinite(transit_margin_m) or transit_margin_m <= CLEARANCE:
+            raise ValueError("Transit margin must exceed the opening clearance")
+        self.transit_margin_m = float(transit_margin_m)
         if only_pickup and not self.start_from_support:
             raise ValueError("Pickup-only mode requires the original support stage")
         if yaw_offsets_deg is None:
@@ -174,6 +182,8 @@ class RGBDTulipControl:
         if np.any(p < 0.) or not np.any(p > 0.):
             raise ValueError("Invalid vase preferences")
         self.prior = self.confidence = p / p.sum()
+        # Eq. (2) of the paper; the default keeps the vendored replay scoring.
+        self.goal_belief = GoalBelief(self.prior) if paper_goal_belief else None
         self.phase, self.active = "rack_lift" if self.start_from_support else "transit", None
         self.result = self.reason = self.hold_reason = None
         self.status = "TRACKING"
@@ -352,14 +362,23 @@ class RGBDTulipControl:
             self._upright = Rotation.from_rotvec(_limited(.25*tilt, 2.*distance)) * self._upright
 
     def _choice(self, u, direction, mouths):
-        distance = np.linalg.norm(u + .075*direction - mouths[:, :2], axis=1)
-        logits = np.log(.60*self.prior + .40/len(self.prior)) - distance / .026
-        p = np.exp(logits - logits.max())
-        p /= p.sum()
+        if self.goal_belief is not None:
+            p, _ = self.goal_belief.predict(self.u, u, mouths[:, :2])
+        else:
+            distance = np.linalg.norm(u + .075*direction - mouths[:, :2], axis=1)
+            logits = np.log(.60*self.prior + .40/len(self.prior)) - distance / .026
+            p = np.exp(logits - logits.max())
+            p /= p.sum()
         best = int(p.argmax())
         if self.active is not None and (self._entered or p[best] <= p[self.active] + .10):
             best = self.active
         return best, p
+
+    def _move_cursor(self, u, mouths):
+        # Every accepted cursor motion after transport starts is steering evidence.
+        if self.goal_belief is not None:
+            self.confidence = self.goal_belief.update(self.u, u, mouths[:, :2])
+        self.u = u
 
     def _direct_extent(self, flower):
         if all(flower[key]["source"] == "rgbd" for key in ("tip", "lowest")):
@@ -485,7 +504,7 @@ class RGBDTulipControl:
                         raise Unobserved("vase clearance unconfirmed at lift limit")
                     else:
                         self.pose[2] += min(distance, self._entry_z+.25-self.pose[2])
-                    self.u = u
+                    self._move_cursor(u, mouths)
             else:
                 kind = self._vase_step(pkt, tcp, tip, st, low, sl, mouths, rims, u, direction, strength, distance)
         if kind and self._stable(kind, pkt, top, tip):
@@ -539,7 +558,7 @@ class RGBDTulipControl:
             self.phase, self.active, self._entry_z = "withdraw", idx, self.pose[2]
             self._entry_radius = radius
             self.pose[2] += distance
-            self.u = u
+            self._move_cursor(u, mouths)
             return None
         floor = None
         try:
@@ -594,7 +613,7 @@ class RGBDTulipControl:
         if (inward and radius <= distance+1e-9) or (radius <= .004 and self._entered):
             u = mouth[:2].copy()
         r = np.linalg.norm(u-mouth[:2])
-        high = mouths[:,2].max()+.085
+        high = mouths[:,2].max()+self.transit_margin_m
         fraction = alpha(r)
         if floor is None:
             # The operator's intermediate goal is referenced to the observed
@@ -654,7 +673,8 @@ class RGBDTulipControl:
         upright = Rotation.from_euler("z", self.yaw_offsets_deg[idx], degrees=True) * self._upright
         rot = Rotation.from_rotvec(_limited((upright*rot.inv()).as_rotvec(), 8.*distance)) * rot
         self.pose = np.r_[desired - rot.apply(self._tip_in_tcp), rot.as_quat()]
-        self.u, self.active, self.confidence = u, idx, confidence
+        self.active, self.confidence = idx, confidence
+        self._move_cursor(u, mouths)
         self.phase = "insert" if target_z < mouth[2]+.020 else "transit"
         return None
 
@@ -783,7 +803,7 @@ class RGBDTulipControl:
                 self.phase = "transit"
             else:
                 self.pose[2] += max(0.,min(distance,max_z-self.pose[2]))
-            self.u = u
+            self._move_cursor(u, mouths)
         elif self.phase == "transit":
             # At the start of transit the flower may still be lower than both
             # lips. Bring it to transport height with the same held stick.
@@ -815,7 +835,7 @@ class RGBDTulipControl:
             turn = _limited((upright*cmd_rot.inv()).as_rotvec(), 8.*distance)
             rotation = Rotation.from_rotvec(turn)*cmd_rot
             self.pose = np.r_[desired_tip-rotation.apply(anchor["tip"]), rotation.as_quat()]
-            self.u = u
+            self._move_cursor(u, mouths)
             if r <= .010 and np.linalg.norm(tip[:2]-mouth[:2]) <= anchor["alignment"][idx]:
                 self._entered = True
                 self.phase, self._inward = "insert", direction.copy()
