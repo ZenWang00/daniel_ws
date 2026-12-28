@@ -60,11 +60,11 @@ def experiment(tmp_path):
     exp = InsertionExperiment(args)
     exp.ids, exp.names, exp.weights = [2], ['tube_01'], [1.]
     exp.tracking_ids = [2, 1, 0, 3, 4, 5, 6, 7]
-    exp.roles = dict(stages=['pick', 'insert'], plan=dict(status='ok', stages=[], note='mock compiled plan'),
+    exp.roles = dict(stages=['pick', 'insert'], plan=dict(status='ok', subtasks=[], note='mock compiled plan'),
                      tube=dict(mask_id=10, grasp_keypoint_id=2, axis_from_keypoint_id=1,
                                axis_toward_tip_keypoint_id=0, tip_keypoint_id=0, top_keypoint_id=1),
                      cups=[dict(object_name='cup_01', mask_id=20, mouth_keypoint_ids=[3, 4, 5, 6],
-                                floor_keypoint_ids=[7], weight=1.)],
+                                weight=1.)],
                      ids=exp.tracking_ids.copy(), mask_ids=[10, 10, 10, 20, 20, 20, 20, 20])
     exp.plan_stages = ['pick', 'insert']
     exp.grasps = [dict(keypoint_index=2, pregrasp_pose_world=[.33, 0., .25, 0., 0., 0., 1.],

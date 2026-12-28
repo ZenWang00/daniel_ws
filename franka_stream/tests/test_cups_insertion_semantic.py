@@ -1,4 +1,4 @@
-"""Offline tests for VLM functional pickup/insertion roles; no robot/API calls."""
+"""Offline tests for the VLM task plan and its keypoint roles; no robot/API calls."""
 import copy
 import io
 import json
@@ -27,8 +27,7 @@ def fixture(cup_count=1):
                                pixel_rc=[16 + delta[1] * 50, 15 + index * 8 + delta[0] * 50]))
             ids.append(key)
         members[str(20 + index)] = list(ids)
-        cups.append(dict(mask_id=20 + index, mouth_keypoint_ids=list(ids),
-                         floor_keypoint_ids=[ids[0]], weight=index + 1))
+        cups.append(dict(mask_id=20 + index, mouth_keypoint_ids=list(ids), weight=index + 1))
     proposal = dict(frame_id=100, candidates=points, mask_members=members)
     value = dict(status="ok", tube=dict(mask_id=10, grasp_keypoint_id=2,
                  axis_from_keypoint_id=0, axis_toward_tip_keypoint_id=1,
@@ -47,20 +46,17 @@ def response(value, **overrides):
 
 
 def plan_from_roles(value, *, pick_only=False):
+    """The model's answer that names the same keypoints."""
     tube = value["tube"]
-    pick = dict(type="pick", candidates=[dict(object=f"mask_{tube['mask_id']}", mask_id=tube["mask_id"],
-                grasp=tube["grasp_keypoint_id"], tip=tube["tip_keypoint_id"], top=tube["top_keypoint_id"],
-                axis_from=tube["axis_from_keypoint_id"], axis_toward=tube["axis_toward_tip_keypoint_id"], weight=1.)],
-                approach=semantic.PICK_APPROACH.copy(),
-                final=(semantic.PICK_ONLY_FINAL if pick_only else semantic.PICK_FINAL).copy(),
-                completion=semantic.PICK_COMPLETION.copy())
-    stages = [pick]
+    subtasks = [dict(type="grasp", candidates=[dict(
+        object=tube["mask_id"], weight=1., grasp_point=tube["grasp_keypoint_id"],
+        moving_point=None if pick_only else tube["tip_keypoint_id"],
+        up_axis=[tube["axis_toward_tip_keypoint_id"], tube["axis_from_keypoint_id"]], front_axis=None)])]
     if not pick_only:
-        stages.append(dict(type="insert", held_object="selected_in_pick",
-                          candidates=[dict(cup, object=f"mask_{cup['mask_id']}") for cup in value["cups"]],
-                          approach=semantic.INSERT_APPROACH.copy(), final=semantic.INSERT_FINAL.copy(),
-                          completion=semantic.INSERT_COMPLETION.copy()))
-    return dict(status=value["status"], stages=stages, note=value["note"])
+        subtasks.append(dict(type="interact", goal_point="inside", goal_axis="upright", candidates=[
+            dict(object=cup["mask_id"], weight=cup["weight"], target_points=list(cup["mouth_keypoint_ids"]))
+            for cup in value["cups"]]))
+    return dict(status=value["status"], subtasks=subtasks, note=value["note"])
 
 
 class ValidateInsertionRolesTest(unittest.TestCase):
@@ -101,23 +97,19 @@ class ValidateInsertionRolesTest(unittest.TestCase):
         selected = semantic.validate_geometry_roles(value, proposal)
         self.assertIsNone(selected["tube"]["tip_keypoint_id"])
         self.assertIsNone(selected["tube"]["top_keypoint_id"])
-        self.assertEqual(selected["cups"][0]["floor_keypoint_ids"], [3])
         self.assertNotIn(None, selected["ids"])
 
-    def test_visible_endpoints_and_interior_floor_are_tracked_with_their_owners(self):
+    def test_visible_endpoints_are_tracked_with_their_owner(self):
         proposal, value, _ = fixture()
-        tip, top, floor = len(proposal["candidates"]), len(proposal["candidates"]) + 1, len(proposal["candidates"]) + 2
+        tip, top = len(proposal["candidates"]), len(proposal["candidates"]) + 1
         proposal["candidates"].extend([
             dict(id=tip, world=[.20, -.2, .09], pixel_rc=[5, 3]),
-            dict(id=top, world=[.20, -.2, .21], pixel_rc=[1, 3]),
-            dict(id=floor, world=[.35, .1, .02], pixel_rc=[16, 15])])
+            dict(id=top, world=[.20, -.2, .21], pixel_rc=[1, 3])])
         proposal["mask_members"]["10"].extend([tip, top])
-        proposal["mask_members"]["20"].append(floor)
         value["tube"].update(tip_keypoint_id=tip, top_keypoint_id=top)
-        value["cups"][0]["floor_keypoint_ids"] = [floor]
         selected = semantic.validate_geometry_roles(value, proposal)
         owners = dict(zip(selected["ids"], selected["mask_ids"]))
-        self.assertEqual([owners[key] for key in (tip, top, floor)], [10, 10, 20])
+        self.assertEqual([owners[key] for key in (tip, top)], [10, 10])
         self.assertEqual(selected["ids"][:5], [2, 0, 1, tip, top])
 
     def test_physical_ends_reject_wrong_owner_and_same_end(self):
@@ -129,37 +121,13 @@ class ValidateInsertionRolesTest(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 semantic.validate_geometry_roles(value, proposal)
 
-    def test_cup_functional_points_still_require_owned_nonempty_id_lists(self):
+    def test_target_points_require_owned_nonempty_id_lists(self):
         proposal, valid, _ = fixture()
-        for role in ("mouth_keypoint_ids", "floor_keypoint_ids"):
-            for keys in (None, [], [0], [True], [900], [3, 3]):
-                value = copy.deepcopy(valid)
-                value["cups"][0][role] = keys
-                with self.subTest(role=role, keys=keys), self.assertRaises(ValueError):
-                    semantic.validate_geometry_roles(value, proposal)
-
-    def test_single_point_can_bind_both_mouth_and_floor_and_is_tracked_once(self):
-        proposal, value, _ = fixture()
-        value["cups"][0].update(mouth_keypoint_ids=[3], floor_keypoint_ids=[3])
-        result = semantic.validate_geometry_roles(value, proposal)
-        self.assertEqual(result["cups"][0]["mouth_keypoint_ids"], [3])
-        self.assertEqual(result["cups"][0]["floor_keypoint_ids"], [3])
-        self.assertEqual(result["ids"], [2, 0, 1, 3])
-        self.assertEqual(result["mask_ids"], [10, 10, 10, 20])
-
-    def test_multiple_reference_points_preserve_arithmetic_mean_inputs_and_shared_ids(self):
-        proposal, value, _ = fixture()
-        value["cups"][0].update(mouth_keypoint_ids=[3, 4], floor_keypoint_ids=[4, 5])
-        result = semantic.validate_geometry_roles(value, proposal)
-        selected = result["cups"][0]
-        self.assertEqual(selected["mouth_keypoint_ids"], [3, 4])
-        self.assertEqual(selected["floor_keypoint_ids"], [4, 5])
-        self.assertEqual(result["ids"], [2, 0, 1, 3, 4, 5])
-        by_id = {point["id"]: point["world"] for point in proposal["candidates"]}
-        np.testing.assert_allclose(np.mean([by_id[key] for key in selected["mouth_keypoint_ids"]], axis=0),
-                                   [.37, .12, .1])
-        np.testing.assert_allclose(np.mean([by_id[key] for key in selected["floor_keypoint_ids"]], axis=0),
-                                   [.33, .12, .1])
+        for keys in (None, [], [0], [True], [900], [3, 3]):
+            value = copy.deepcopy(valid)
+            value["cups"][0]["mouth_keypoint_ids"] = keys
+            with self.subTest(keys=keys), self.assertRaises(ValueError):
+                semantic.validate_geometry_roles(value, proposal)
 
     def test_missing_objects_and_insufficient_evidence(self):
         proposal, valid, _ = fixture()
@@ -238,25 +206,6 @@ class ValidateInsertionRolesTest(unittest.TestCase):
                 result = semantic.validate_geometry_roles(value, proposal)
                 self.assertEqual(result["cups"][0]["mouth_keypoint_ids"], value["cups"][0]["mouth_keypoint_ids"])
 
-    def test_reported_41_mm_front_rear_height_difference_does_not_reject_estimate(self):
-        proposal, value, _ = fixture()
-        proposal["candidates"][3]["world"][2] = .021
-        proposal["candidates"][4]["world"][2] = .062
-        value["cups"][0].update(mouth_keypoint_ids=[3, 4], floor_keypoint_ids=[4])
-        result = semantic.compile_plan(plan_from_roles(value), proposal)
-        self.assertEqual(result["stages"], ["pick", "insert"])
-        self.assertEqual(result["cups"][0]["mouth_keypoint_ids"], [3, 4])
-        self.assertEqual(result["cups"][0]["floor_keypoint_ids"], [4])
-
-    def test_floor_estimate_need_not_be_below_or_inside_mouth(self):
-        for world in ([.35, .1, .3], [.95, .1, .02], [.35, .1, .1]):
-            proposal, value, _ = fixture()
-            proposal["candidates"][6]["world"] = world
-            value["cups"][0].update(mouth_keypoint_ids=[3], floor_keypoint_ids=[6])
-            with self.subTest(world=world):
-                result = semantic.validate_geometry_roles(value, proposal)
-                self.assertEqual(result["cups"][0]["floor_keypoint_ids"], [6])
-
     def test_cup_estimate_still_requires_finite_three_dimensional_coordinates(self):
         for world in ([np.nan, .1, .1], [.35, np.inf, .1], [.35, .1]):
             proposal, value, _ = fixture()
@@ -277,7 +226,7 @@ class ValidateInsertionRolesTest(unittest.TestCase):
 
 
 class CompilePlanTest(unittest.TestCase):
-    def test_pick_only_compiles_without_cups_or_insertion_roles(self):
+    def test_grasp_only_needs_no_target(self):
         proposal, roles, _ = fixture(0)
         plan = plan_from_roles(roles, pick_only=True)
         result = semantic.compile_plan(plan, proposal)
@@ -285,68 +234,72 @@ class CompilePlanTest(unittest.TestCase):
         self.assertEqual(result["cups"], [])
         self.assertEqual(result["ids"], [2, 0, 1])
         self.assertEqual(result["mask_ids"], [10, 10, 10])
+        self.assertIsNone(result["tube"]["tip_keypoint_id"])
         self.assertEqual(result["plan"], plan)
 
-    def test_pick_insert_preserves_model_roles_and_positive_soft_priors(self):
+    def test_answer_binds_the_roles_that_the_controllers_read(self):
         proposal, roles, _ = fixture(3)
         plan = plan_from_roles(roles)
-        plan["stages"][1]["candidates"].reverse()
+        plan["subtasks"][1]["candidates"].reverse()
         result = semantic.compile_plan(plan, proposal)
         self.assertEqual(result["stages"], ["pick", "insert"])
         self.assertEqual(result["tube"], roles["tube"])
         self.assertEqual([cup["object_name"] for cup in result["cups"]], ["cup_01", "cup_02", "cup_03"])
         self.assertAlmostEqual(result["cups"][2]["weight"], .5)
         by_mask = {cup["mask_id"]: cup["weight"] for cup in result["cups"]}
-        for cup in result["plan"]["stages"][1]["candidates"]:
-            self.assertEqual(cup["weight"], by_mask[cup["mask_id"]])
-        self.assertEqual(plan["stages"][1]["candidates"][0]["weight"], 3)  # Caller evidence is not mutated.
+        for target in result["plan"]["subtasks"][1]["candidates"]:
+            self.assertAlmostEqual(target["weight"], by_mask[target["object"]])
+        self.assertEqual(plan["subtasks"][1]["candidates"][0]["weight"], 3)  # Caller evidence is not mutated.
 
-    def test_stage_order_is_bounded_and_cannot_skip_pick(self):
+    def test_valid_plans_beyond_this_robot_are_named_not_executed(self):
         proposal, roles, _ = fixture()
         base = plan_from_roles(roles)
-        for stages in ([], list(reversed(base["stages"])), base["stages"] * 2,
-                       [base["stages"][1]], [dict(type="pour")]):
-            with self.subTest(stages=stages), self.assertRaisesRegex(ValueError, "stage"):
-                semantic.compile_plan(dict(base, stages=stages), proposal)
+        pour = copy.deepcopy(base)
+        pour["subtasks"][1].update(goal_point="above", goal_axis="tilted")
+        pour["subtasks"][0]["candidates"][0]["front_axis"] = [0, 2]
+        place = copy.deepcopy(base)
+        place["subtasks"][1]["goal_point"] = "on"
+        two = copy.deepcopy(base)
+        two["subtasks"][0]["candidates"] *= 2
+        longer = copy.deepcopy(base)
+        longer["subtasks"].append(copy.deepcopy(base["subtasks"][1]))
+        for plan, reason in ((pour, r"goal above \+ tilted"), (place, r"goal on \+ upright"),
+                             (two, "2 objects to grasp"), (longer, "grasp -> interact -> interact")):
+            with self.subTest(reason=reason), \
+                    self.assertRaisesRegex(ValueError, "cannot execute it yet: .*" + reason):
+                semantic.compile_plan(plan, proposal)
 
-    def test_held_object_must_follow_actual_pick(self):
+    def test_an_object_must_be_grasped_before_it_interacts(self):
         proposal, roles, _ = fixture()
-        plan = plan_from_roles(roles)
-        plan["stages"][1]["held_object"] = "mask_20"
-        with self.assertRaisesRegex(ValueError, "selected_in_pick"):
-            semantic.compile_plan(plan, proposal)
+        base = plan_from_roles(roles)
+        for subtasks, reason in (([], "subtask list"), ([base["subtasks"][1]], "grasped in an earlier"),
+                                 ([dict(type="pour")], "Unknown subtask type")):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                semantic.compile_plan(dict(base, subtasks=subtasks), proposal)
 
-    def test_unsupported_actions_rejected_in_every_action_field(self):
+    def test_held_object_needs_a_lower_moving_point_and_a_real_axis(self):
         proposal, roles, _ = fixture()
-        for index, field, extra in ((0, "approach", "hold_lb"), (0, "final", "open_after_empty_grasp"),
-                                    (0, "completion", "both_fingers_contact_confirmed"),
-                                    (1, "approach", "lift_from_rack"), (1, "final", "press_a_again"),
-                                    (1, "completion", "release_tube")):
+        for changes, reason in ((dict(moving_point=None), "needs a moving_point"),
+                                (dict(moving_point=0), "lower end"),
+                                (dict(moving_point=3), "ownership"),
+                                (dict(up_axis=[1]), "two distinct"), (dict(up_axis=[1, 1]), "two distinct"),
+                                (dict(up_axis=None), "two distinct"), (dict(front_axis=[0, 3]), "ownership"),
+                                (dict(grasp_point=3), "ownership")):
             plan = plan_from_roles(roles)
-            plan["stages"][index][field].append(extra)
-            with self.subTest(index=index, field=field), self.assertRaisesRegex(ValueError, "bounded action"):
+            plan["subtasks"][0]["candidates"][0].update(changes)
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, reason):
                 semantic.compile_plan(plan, proposal)
 
-    def test_object_identity_and_candidate_count_checked(self):
+    def test_malformed_answers_are_not_execution_plans(self):
         proposal, roles, _ = fixture()
         base = plan_from_roles(roles)
-        wrong = copy.deepcopy(base)
-        wrong["stages"][0]["candidates"][0]["object"] = "mask_20"
-        extra = copy.deepcopy(base)
-        extra["stages"][0]["candidates"] *= 2
-        no_cups = copy.deepcopy(base)
-        no_cups["stages"][1]["candidates"] = []
-        zero_prior = copy.deepcopy(base)
-        zero_prior["stages"][0]["candidates"][0]["weight"] = 0
-        for plan in (wrong, extra, no_cups, zero_prior):
-            with self.subTest(plan=plan), self.assertRaises(ValueError):
-                semantic.compile_plan(plan, proposal)
-
-    def test_unknown_fields_and_insufficient_evidence_are_not_execution_plans(self):
-        proposal, roles, _ = fixture()
-        base = plan_from_roles(roles)
-        for plan in (dict(base, execute_code="robot.move()"),
-                     dict(status="insufficient_evidence", stages=[], note="No tube")):
+        no_target, zero, extra, goal = (copy.deepcopy(base) for _ in range(4))
+        no_target["subtasks"][1]["candidates"] = []
+        zero["subtasks"][0]["candidates"][0]["weight"] = 0
+        extra["subtasks"][1]["candidates"][0]["coordinates"] = [0, 0, 0]
+        goal["subtasks"][1]["goal_point"] = "beside"
+        for plan in (no_target, zero, extra, goal, dict(base, execute_code="robot.move()"),
+                     dict(status="insufficient_evidence", subtasks=[], note="No pen")):
             with self.subTest(plan=plan), self.assertRaises(ValueError):
                 semantic.compile_plan(plan, proposal)
 
@@ -376,25 +329,23 @@ class SelectInsertionRolesTest(unittest.TestCase):
         self.assertEqual(sent["reasoning_effort"], "low")
         self.assertTrue(sent["response_format"]["json_schema"]["strict"])
         content = sent["messages"][0]["content"]
-        self.assertEqual(len(content), 3)
-        self.assertEqual(json.loads(content[0]["text"])["task"], semantic.TASK)
-        self.assertEqual(json.loads(content[0]["text"])["candidates"], self.proposal["candidates"])
+        self.assertEqual([item["type"] for item in content], ["text", "text", "image_url", "image_url"])
+        self.assertTrue(content[0]["text"].endswith(f'Task: "{semantic.TASK}"\n'))
+        self.assertNotIn("{instruction}", content[0]["text"])
+        scene = json.loads(content[1]["text"].split("\n", 1)[1])
+        self.assertEqual([(p["id"], p["position_m"]) for p in scene["keypoints"]],
+                         [(p["id"], p["world"]) for p in self.proposal["candidates"]])
+        self.assertEqual({o["object"]: o["keypoints"] for o in scene["objects"]},
+                         {int(mask): keys for mask, keys in self.proposal["mask_members"].items()})
         record = json.loads((Path(self.directory.name) / "insertion_semantics.json").read_text())
         self.assertEqual(record["selections"], result)
         self.assertEqual(record["model"], "gpt-6-astra-observed")
         self.assertEqual(record["requested_model"], "gpt-6-astra")
         self.assertEqual(record["frame_id"], 100)
         self.assertGreaterEqual(record["duration_seconds"], 0)
-        self.assertEqual(record["selection_policy"]["grasp_target"], "tube")
-        self.assertEqual(record["selection_policy"]["insertion_reference"],
-                         "estimated_tip_at_estimated_cup_floor_plus_0.022_m")
-        self.assertEqual(record["selection_policy"]["version"], 5)
-        self.assertEqual(record["selection_policy"]["cup_landmark_semantics"],
-                         "functional_landmark_estimate_not_certified")
-        self.assertEqual(record["cup_landmark_semantics"], "functional_landmark_estimate_not_certified")
+        self.assertEqual(record["selection_policy"]["version"], 6)
         self.assertEqual(record["stages"], ["pick", "insert"])
         self.assertEqual(record["compiled_plan"], result["plan"])
-        self.assertEqual(json.loads(content[0]["text"])["objects"]["mask_10"]["mask_id"], 10)
         for path in Path(self.directory.name).glob("*.json"):
             self.assertNotIn(self.config["OPENAI_API_KEY"], path.read_text())
 
@@ -404,22 +355,27 @@ class SelectInsertionRolesTest(unittest.TestCase):
             self.assertEqual(self.select({}), expected)
             self.assertEqual(call.call_count, 1)
 
-    def test_structured_schema_exposes_nonempty_functional_reference_lists(self):
-        schema = semantic._schema()
-        insert = schema["properties"]["stages"]["items"]["anyOf"][1]
-        fields = insert["properties"]["candidates"]["items"]["properties"]
-        for name in ("mouth_keypoint_ids", "floor_keypoint_ids"):
-            self.assertEqual(fields[name]["type"], "array")
-            self.assertEqual(fields[name]["minItems"], 1)
-        self.assertNotIn("opening_keypoint_ids", fields)
-        self.assertNotIn("floor_keypoint_id", fields)
+    def test_enforced_schema_has_the_fields_that_the_prompt_describes(self):
+        grasp, interact = semantic._schema()["properties"]["subtasks"]["items"]["anyOf"]
+        for subtask, fields in ((grasp, semantic.GRASP_FIELDS), (interact, semantic.TARGET_FIELDS)):
+            candidate = subtask["properties"]["candidates"]["items"]
+            self.assertEqual(set(candidate["properties"]), fields)
+            self.assertEqual(set(candidate["required"]), fields)
+            for name in fields:
+                self.assertIn(f'"{name}"', semantic.INSTRUCTION)
+        self.assertEqual(set(interact["required"]), {"type", "goal_point", "goal_axis", "candidates"})
+
+    def test_prompt_names_no_object_of_the_experiment(self):
+        text = semantic.INSTRUCTION.lower()
+        for word in ("tube", "black", "stem", "flower", "vase", "insert"):
+            self.assertNotIn(word, text)
 
     def test_previous_strict_geometry_policy_cache_is_rejected_without_api(self):
         with patch.object(semantic.urllib.request, "urlopen", return_value=response(self.value)):
             self.select()
         path = Path(self.directory.name)/"insertion_semantics.json"
         record = json.loads(path.read_text())
-        record["selection_policy"]["version"] = 4
+        record["selection_policy"]["version"] = 5
         path.write_text(json.dumps(record))
         with patch.object(semantic.urllib.request, "urlopen") as call, \
                 self.assertRaisesRegex(ValueError, "initial insertion task or evidence"):
@@ -435,8 +391,8 @@ class SelectInsertionRolesTest(unittest.TestCase):
                     patch.object(semantic.urllib.request, "urlopen", return_value=response(value)) as call:
                 result = semantic.select_insertion_roles(proposal, arrays, directory, self.config, task)
                 sent = json.loads(call.call_args.args[0].data)
-                self.assertEqual(json.loads(sent["messages"][0]["content"][0]["text"])["task"], task)
-                self.assertEqual(result["stages"], [stage["type"] for stage in value["stages"]])
+                self.assertIn(f'Task: "{task}"', sent["messages"][0]["content"][0]["text"])
+                self.assertEqual(result["stages"], ["pick"] if pick_only else ["pick", "insert"])
                 self.assertEqual(result["cups"] == [], pick_only)
                 self.assertEqual(call.call_count, 1)
                 cached = semantic.select_insertion_roles(proposal, arrays, directory, {}, task)
@@ -502,7 +458,7 @@ class SelectInsertionRolesTest(unittest.TestCase):
         self.assertGreaterEqual(failure["duration_seconds"], 0)
 
     def test_invalid_api_roles_stop_initialization_and_record_evidence(self):
-        self.value["stages"][0]["candidates"][0]["grasp"] = 3
+        self.value["subtasks"][0]["candidates"][0]["grasp_point"] = 3
         with patch.object(semantic.urllib.request, "urlopen", return_value=response(self.value)), \
                 self.assertRaisesRegex(ValueError, "ownership"):
             self.select()

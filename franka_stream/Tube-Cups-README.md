@@ -2,9 +2,16 @@
 
 此入口迁移原 `Planned-Tulip` 插花实验，将花换为黑色管子、瓶子换为杯子。
 基线是 `master-thesis-workspace/main@7f1d398d5dffbc2bec3932f290ef6993c5c8617e`。
-VLM 根据任务和同帧关键点返回有顺序的 `pick` 或 `pick → insert` 阶段，
-并给出管子角色、各杯子的杯口/内底参考点及语义权重。执行端校验计划格式后使用已有控制技能；
-启动参数启用规划入口，不直接决定 VLM 必须输出哪个阶段。
+VLM 根据任务和同帧关键点把任务拆成有顺序的子任务，只有两种：`grasp`（抓取）和 `interact`（把手里的物体移到目标处）。
+prompt 写法参考 ReKep：只有通用规则和例子，不写具体物体，任务在最后填入（`cups/insertion_semantic.py` 的 `INSTRUCTION`）。
+
+- `grasp` 给出抓取点、`moving_point`（之后要到达目标的点）、`up_axis`，倾斜的物体再加 `front_axis`。
+- `interact` 给出 `goal_point`（inside / on / above）、`goal_axis`（upright / tilted）和每个候选目标的参考点。
+  插入是 inside + upright，倒水是 above + tilted。
+
+真机目前只能执行“抓一个物体”，或再加一个 inside + upright 的目标；其他计划会在运动前停止并说明原因。
+日志和终端里仍用原来的阶段名：`grasp` 对应 `pick`，inside + upright 的 `interact` 对应 `insert`。
+启动参数启用规划入口，不直接决定 VLM 必须输出哪个子任务。
 
 流程为：稳定 RGB-D → SAM → Astra 筛选任务 mask → DINO 关键点 →
 Astra 生成阶段计划 → 测量管子和杯口 → GraspNet/FR3 筛选管子抓姿 → 原抓取控制 → 论文的搬运和插入规则。
@@ -23,8 +30,8 @@ python3 docker/station.py cups --task "抓取黑色管子并将其插入杯子" 
 
 默认 PREVIEW 不发送机器人目标或夹爪动作。它运行识别、VLM 计划、功能点绑定和抓姿生成，
 不会假装完成抓取并进入真实插入。`--insert` 是上述默认任务的简写；
-`--task "抓取黑色管子并保持夹持"` 可让 VLM 返回仅 `pick` 的计划。
-仍只支持这两个技能，不是任意任务执行器。不加 `--insert` 或 `--task` 时保留旧圆柱体抓取入口。
+`--task "抓取黑色管子并保持夹持"` 可让 VLM 返回只有 `grasp` 的计划。
+不是任意任务执行器。不加 `--insert` 或 `--task` 时保留旧圆柱体抓取入口。
 
 在 M70q 控制器与 FCI 已正常运行、预览中的角色和候选正确时，执行命令为：
 
@@ -80,7 +87,7 @@ A 确认后的自动平移固定为 0.01 m/s，转姿态为 0.3 rad/s。
 
 ## 杯口和管子的测量
 
-VLM 仍从已有编号点选择物体和角色：管身抓取点、轴向点、管尖和管顶，以及每个杯子的杯口和内底参考点。
+VLM 从已有编号点选择物体和角色：管身抓取点、轴向的两个点、管尖，以及每个杯子的杯口参考点。
 这些点决定“哪个物体、哪一端”，不再直接当作杯口中心或管子末端：杯子远侧边缘的点常读到后面桌面的深度，
 管端的点也不在轴线上。几何由 `cups/silhouette.py` 对每帧的整个物体轮廓测量，在视觉进程里计算：
 
@@ -105,7 +112,7 @@ VLM 仍从已有编号点选择物体和角色：管身抓取点、轴向点、�
 每次仍保存到 `tmp/cups/session-*`，新增：
 
 - `insertion_semantic_prompt.json`、`insertion_numbered_keypoints.png`：实际任务与同帧证据。
-- `insertion_semantics.json`、`compiled-plan.json`：模型原始阶段、校验后的计划、角色与权重。
+- `insertion_semantics.json`、`compiled-plan.json`：模型原始回答、校验后的计划、角色与权重。
 - `initial-insertion-geometry.json`、`insertion-handoff-*.json`：抓前测得的管子和杯口、闭爪交接使用的几何。
 - `events.jsonl`：计划接受、阶段转换、B 请求与取消。`cup_opening_accepted` 是杯口首次测好或移动；
   `insertion_observation` 逐帧记录原始的管子和杯口测量值，以及管子观测是否被采用。
