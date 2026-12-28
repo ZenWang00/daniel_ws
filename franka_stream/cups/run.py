@@ -19,6 +19,7 @@ from .display import render, input_mapping
 from .input import CupPad, InputGate
 from .ipc import WorkerClient, atomic_json
 from .grasp_selection import NoFeasibleGraspError
+from .screen_recording import FPS, ScreenRecording
 from .semantic import TASK
 
 
@@ -87,6 +88,7 @@ class Experiment:
         self.grasp = WorkerClient(self.directory, 'grasp', timeout=120)
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='cup-preparation')
         self.last_render = 0.
+        self.recording = ScreenRecording(self.directory/'monitor.avi')
         self.ids, self.names, self.weights, self.grasps = [], [], [], []
         self.sample = self.controller = self.handle = None
         self.status = 'Starting'
@@ -137,6 +139,9 @@ class Experiment:
             return
         self.last_render = time.monotonic()
         image = render(frame, **self.display_state(state))
+        if self.recording.add(image):
+            self.log('screen_recording_started', file=self.recording.path.name, fps=FPS,
+                     started_at=self.recording.started_at)
         cv2.imshow('Daniel | Franka | D405', image)
         if cv2.waitKey(1) & 0xff in (ord('q'), 27):
             raise KeyboardInterrupt
@@ -845,6 +850,7 @@ class Experiment:
             if label == 'robot':
                 self.save_failure()
         self.pool.shutdown(wait=False, cancel_futures=True)
+        self.recording.close()
         (self.directory/'stop').touch()
         self.events.close()
         if not self.args.headless:

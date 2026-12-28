@@ -121,6 +121,9 @@ VLM 从已有编号点选择物体和角色：每根管子的管身抓取点、�
 - `insertion_semantic_prompt.json`、`insertion_numbered_keypoints.png`：实际任务与同帧证据。
 - `insertion_semantics.json`、`compiled-plan.json`：模型原始回答、校验后的计划、角色与权重。
 - `initial-insertion-geometry.json`、`insertion-handoff-*.json`：抓前测得的管子和杯口、闭爪交接使用的几何。
+- `monitor.avi`：监控画面的录像，从画面第一次出现录到程序退出，按真实时间播放（15 帧/秒，约每分钟 6 MB）。
+  画面暂停时重复最后一帧。`events.jsonl` 里 `screen_recording_started` 的 `started_at` 是录像的起点：
+  某条事件在录像中的时刻 = 该事件的 `time` − `started_at`。录像失败只提示，不影响机器人程序；`--headless` 时不录。
 - `events.jsonl`：计划接受、阶段转换、B 请求与取消。`cup_opening_accepted` 是杯口首次测好或移动；
   `insertion_observation` 逐帧记录原始的管子和杯口测量值，以及管子观测是否被采用。
 - `insertion_control_state` 记录插入控制的阶段变化；原故障诊断保存最近输入、实际状态、目标及失败位置。
