@@ -708,3 +708,94 @@ def test_graspnet_and_its_checks_see_one_tube_at_a_time(experiment):
          patch('cups.grasp_selection.select_grasps', return_value=['grasp']) as select:
         assert exp.prepare(sample, np.zeros((1, 17))) == ['grasp']
     assert select.call_args.args[3] == [10] and select.call_args.kwargs['object_names'] == ['tube_02']
+
+
+def inserting(exp, tubes=2):
+    """Bring a held tube into the insert stage; the arm follows every command."""
+    if tubes == 2:
+        with_two_tubes(exp)
+        refresh(exp, GRASPS)
+        exp.controller.phase = 'closing'
+    now, pose = [100.5], [POSE.copy()]
+
+    def tick(stick=(0., 0.), a=False, feedback=None):
+        now[0] += .02
+        with patch('cups.insertion_runtime.time.monotonic', return_value=now[0]):
+            exp.result = exp.compute_target(dict(stick=np.array(stick), a_pressed=a, enabled=True),
+                                            snapshot(now[0], pose[0]), feedback, .02)
+        pose[0] = exp.result['pose'].copy()
+        return exp.result
+
+    done = dict(status='succeeded', error='')
+    tick(feedback=done)
+    while exp.insertion.core is None:
+        tick(feedback=done)
+    assert tick(a=True, feedback=done)['gripper'] is None and exp.release is None  # Only in the insert stage.
+
+    def towards_cup():
+        error = np.array(CUP['center'][:2])-exp.insertion.core.u
+        return exp.insertion.core.table_mapping.T @ error/max(np.linalg.norm(error), 2e-4)
+
+    while exp.insertion.core.alpha < .9:
+        tick(towards_cup(), feedback=done)
+    return tick, now, pose, towards_cup
+
+
+def test_a_in_the_insert_stage_opens_the_gripper_and_the_program_goes_on(experiment):
+    exp = experiment
+    tick, now, pose, towards_cup = inserting(exp)
+    assert exp.held == 'tube_01' and 'A opens the gripper' in exp.result['warning']
+    result = tick(towards_cup(), a=True, feedback=dict(status='succeeded', error=''))
+    assert result['gripper'] == dict(kind='open', width=.08) and result['phase'] == 'insert'
+    released = np.array([exp.tubes['tube_01'][end] for end in ('tip', 'top')])
+    # Hold still, send nothing again and ignore B until the hand is open.
+    held = pose[0].copy()
+    for _ in range(5):
+        result = tick(-towards_cup(), a=True, feedback=dict(status='pending', error=''))
+        assert result['gripper'] is None
+        np.testing.assert_allclose(result['pose'], held)
+    assert not exp.request_replan(snapshot(now[0], pose[0]), dict(status='pending', error=''))
+    opened = dict(status='succeeded', error='')
+    assert 'released; steer away' in tick(feedback=opened)['warning'] and exp.release == 'done'
+    # The stick raises the hand again, while the tube stays drawn where it was let go.
+    start = pose[0][2]
+    while exp.result['phase'] == 'insert':
+        assert tick(-towards_cup(), a=True, feedback=opened)['gripper'] is None
+    assert pose[0][2] > start+.03
+    exp.pose_history.append((now[0], pose[0].copy()))
+    markers = dict(exp.display_state()['markers'])
+    np.testing.assert_allclose([markers['tube_01 tip'], markers['tube_01 top']], released)
+    # B goes on with the other tube only.
+    with patch('cups.insertion_runtime.time.monotonic', return_value=now[0]):
+        assert exp.request_replan(snapshot(now[0], pose[0]), opened)
+    assert exp.names == ['tube_02'] and exp.ids == [10] and exp.weights == [1.] and exp.release is None
+    state = exp.display_state()
+    assert len(state['ids']) == len(state['points']) == 1
+    tracked(exp, two_tube_sample(60, now[0]+.1))
+    assert exp.grasp_sample(exp.sample)['names'] == ['tube_02']
+    exp.install_grasps(exp.sample, deepcopy(GRASPS[1:]))
+    events = [json.loads(line)['event'] for line in (exp.directory/'events.jsonl').read_text().splitlines()]
+    assert events.count('release_requested') == events.count('release_finished') == 1
+
+
+def test_a_gripper_that_did_not_open_can_be_asked_again(experiment):
+    exp = experiment
+    tick, now, pose, towards_cup = inserting(exp, tubes=1)
+    tick(a=True, feedback=dict(status='succeeded', error=''))
+    tick(feedback=dict(status='failed', error='blocked'))
+    assert exp.release is None
+    assert tick(a=True, feedback=dict(status='failed', error='blocked'))['gripper']['kind'] == 'open'
+    with pytest.raises(RuntimeError, match='opening unconfirmed: no answer'):
+        tick(feedback=dict(status='timeout', error='no answer'))
+
+
+def test_the_only_tube_can_be_grasped_again_after_its_release(experiment):
+    exp = experiment
+    tick, now, pose, towards_cup = inserting(exp, tubes=1)
+    opened = dict(status='succeeded', error='')
+    tick(a=True, feedback=opened)
+    tick(feedback=opened)
+    with patch('cups.insertion_runtime.time.monotonic', return_value=now[0]):
+        assert exp.request_replan(snapshot(now[0], pose[0]), opened)
+    assert exp.names == ['tube_01'] and exp.tubes['tube_01']['source'] == 'released_by_operator'
+    assert 'ends_in_ee_m' not in exp.tubes['tube_01']

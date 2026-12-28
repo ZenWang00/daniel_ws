@@ -21,6 +21,7 @@ GRASP_STALE_M = .02
 # While the arm approaches it may hide a tube end; then the tube looks shorter.
 TUBE_LENGTH_TOLERANCE_M = .01
 PAIRED_POSE_AGE_S = .05
+OPEN_WIDTH_M = .08
 
 
 class InsertionExperiment(Experiment):
@@ -50,6 +51,7 @@ class InsertionExperiment(Experiment):
         self.tubes = {}
         self.tube_views = {}
         self.held = None
+        self.release = None  # 'opening', then 'done', after A in the insert stage.
         self.found = {}
         self.turn = 0
         self.shapes = None
@@ -208,10 +210,12 @@ class InsertionExperiment(Experiment):
         accepted = super().request_replan(snapshot, feedback)
         if accepted:
             self.found, self.turn = {}, 0
-            if self.insertion is not None and previous_stage == 'carry':
+            if self.release == 'done':
+                self._leave_released_tube()
+            elif self.insertion is not None and previous_stage == 'carry':
                 self._remember_held_tube(snapshot)
             self.stage = 'grasp'
-            self.insertion = None
+            self.insertion = self.release = None
             self.insertion_requested_at = None
             self.pending_b_cancel = self.b_cancel_sent = False
             self.log('plan_grasp_recomputed', previous_stage=previous_stage,
@@ -222,6 +226,9 @@ class InsertionExperiment(Experiment):
         if self.replan_requested_at is not None or self.pending_b_cancel:
             return False
         if self.controller.phase == 'fault':
+            return False
+        if self.release == 'opening':
+            self.announce('B ignored: wait until the gripper is open.', event='replan_ignored', phase='opening')
             return False
         # Stop capture motion immediately. If a gripper action is still active,
         # cancel and await its terminal acknowledgement before replacing a goal.
@@ -245,6 +252,39 @@ class InsertionExperiment(Experiment):
         self.tubes[self.held].update(
             tip=ends[0].tolist(), top=ends[1].tolist(), captured_at=self.replan_requested_at,
             source='held_fk_at_replan', ends_in_ee_m=self.insertion.local_ends.tolist())
+
+    def _open_gripper(self, snapshot):
+        """The operator's A in the insert stage lets go of the tube; nothing opens by itself."""
+        self.release = 'opening'
+        ends = self.insertion.held_endpoints(snapshot['pose'])
+        self.tubes[self.held].update(tip=ends[0].tolist(), top=ends[1].tolist(), captured_at=time.monotonic(),
+                                     source='released_by_operator')
+        self.tubes[self.held].pop('ends_in_ee_m', None)
+        self.announce(f'A: opening the gripper to release {self.held}.', event='release_requested', tube=self.held,
+                      cup=self.roles['cups'][self.insertion.selected]['object_name'], ends_m=ends,
+                      insertion_depth_reached=self.insertion.core.alpha)
+        return dict(kind='open', width=OPEN_WIDTH_M)
+
+    def _check_opening(self, feedback):
+        status, error = feedback.get('status'), feedback.get('error')
+        if status == 'pending':
+            return
+        if status not in ('succeeded', 'failed', 'cancelled', 'rejected'):
+            raise RuntimeError(f'Gripper opening unconfirmed: {error or status}')
+        self.release = 'done' if status == 'succeeded' else None
+        self.announce(f'{self.held} released; steer away to raise the open hand.' if self.release else
+                      f'Gripper did not open ({error or status}); press A to try again.',
+                      event='release_finished', tube=self.held, status=status, error=error)
+
+    def _leave_released_tube(self):
+        """B goes on with the other tubes; the last one can be grasped again."""
+        kept = [index for index, name in enumerate(self.names) if name != self.held]
+        if not kept:
+            return
+        self.ids, self.names = [self.ids[index] for index in kept], [self.names[index] for index in kept]
+        weights = np.array(self.weights)[kept]
+        self.weights = (weights/weights.sum()).tolist()
+        self.sample = dict(self.sample, points=self.sample['points'][kept], masks=self.sample['masks'][kept])
 
     def _start_insertion(self, snapshot, stamp, selected):
         self.insertion_requested_at = time.monotonic()
@@ -316,7 +356,9 @@ class InsertionExperiment(Experiment):
                 result.update(phase=self.controller.phase, pose=np.asarray(snapshot['pose']).copy(), gripper=None)
             return result
         self._use_new_view()
-        stick = state['stick'] if state['enabled'] else [0., 0.]
+        if self.release == 'opening':
+            self._check_opening(feedback or {'status': 'pending'})
+        stick = state['stick'] if state['enabled'] and self.release != 'opening' else [0., 0.]
         result = self.insertion.step(
             stick, period, snapshot['pose'], joints=snapshot['q'], flange_to_ee=snapshot['F_T_EE'],
             openings=[self.cup_tracks[cup['object_name']].value for cup in self.roles['cups']])
@@ -331,6 +373,14 @@ class InsertionExperiment(Experiment):
             self.pad.gate = InputGate()
             self.log('carry_ready', pose=result['pose'], tube_views=len(self.insertion.views),
                      tube_ends_in_ee_m=self.insertion.local_ends.tolist(), physical_grasp_validated=False)
+        if state['a_pressed'] and self.release is None and result['phase'] == 'insert':
+            result['gripper'] = self._open_gripper(snapshot)
+        if self.release == 'opening':
+            result['warning'] = 'Opening the gripper; holding'
+        elif self.release == 'done':
+            result['warning'] = f'{self.held} released; steer away to raise the open hand; B continues'
+        elif result['phase'] == 'insert':
+            result['warning'] += '; A opens the gripper'
         self.controller.phase = result['phase']
         self.insertion_message = result['warning']
         return dict(result, error=None, event=None, capture_state=None, locked=None)
@@ -363,7 +413,8 @@ class InsertionExperiment(Experiment):
                 markers.append((name+' opening', track.value['center']))
         tubes = {name: (tube['tip'], tube['top']) for name, tube in self.tubes.items()}
         if self.insertion is not None:
-            tubes = {self.held: self.insertion.held_endpoints(self.pose_history[-1][1])}
+            tubes = {self.held: (tubes[self.held] if self.release else
+                                 self.insertion.held_endpoints(self.pose_history[-1][1]))}
         for name, ends in tubes.items():
             outlines.append(ends)
             markers += [(name+' tip', ends[0]), (name+' top', ends[1])]
@@ -377,7 +428,8 @@ class InsertionExperiment(Experiment):
             value.update(grasps=(), ids=(), points=np.empty((0, 3)), confidence=None,
                          selected=None, locked=None, phase=self.result.get('phase', self.stage),
                          status=self.result.get('warning') or self.insertion_message,
-                         controls='Stick: carry/insert/withdraw | B: recompute grasps | Q/Esc exit')
+                         controls='Stick: carry/insert/withdraw | A in insert: open gripper | '
+                                  'B: recompute grasps | Q/Esc exit')
             if self.insertion is not None:
                 value.update(ids=[cup['object_name'] for cup in self.roles['cups']],
                              points=self.insertion.mouths, confidence=self.insertion.beliefs,
