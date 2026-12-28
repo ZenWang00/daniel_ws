@@ -5,7 +5,7 @@ import time
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from .run import Experiment, frame_payload, observation
+from .run import Experiment, frame_payload, observation, usable_observation
 from .input import InputGate
 from .ipc import atomic_json
 from .insertion import InsertionControl, build_scene, check_openings, seat_in_pads
@@ -13,7 +13,7 @@ from .insertion_semantic import TASK, select_insertion_roles
 from .kinematics import matrix
 from .silhouette import OpeningTrack
 
-# Before planning grasps, wait this long for a clear view of the tube and every cup.
+# Before planning grasps, wait this long for a clear view of the tubes and every cup.
 SHAPE_WAIT_S = 20.
 TUBE_VIEWS = 5
 # While the arm approaches it may hide a tube end; then the tube looks shorter.
@@ -22,8 +22,13 @@ PAIRED_POSE_AGE_S = .05
 
 
 class InsertionExperiment(Experiment):
-    """Connect the grasp and insertion controls using measured tube and cup shapes."""
+    """Connect the grasp and insertion controls using measured tube and cup shapes.
+
+    The stick chooses among all tubes that fit the task, as it does among cups.
+    Insertion continues with the tube that the hand closed on.
+    """
     cups_fixed_per_attempt = False
+    every_object_needs_a_grasp = False
 
     def __init__(self, args):
         super().__init__(args)
@@ -40,8 +45,10 @@ class InsertionExperiment(Experiment):
         self.insertion_message = ''
         self.pose_history = deque(maxlen=500)
         self.cup_tracks = {}
-        self.tube = None
-        self.tube_views = deque(maxlen=TUBE_VIEWS)
+        self.tubes = {}
+        self.tube_views = {}
+        self.not_offered = {}
+        self.held = None
         self.shapes = None
         self.last_target_frame = None
         self.handoff_count = 0
@@ -65,14 +72,13 @@ class InsertionExperiment(Experiment):
         if self.plan_stages not in (['pick'], ['pick', 'insert']):
             raise ValueError('Unsupported compiled VLM stage sequence')
         atomic_json(self.directory/'compiled-plan.json', dict(task=self.task, stages=self.plan_stages,
-                    plan=self.roles['plan'], tube=self.roles['tube'], cups=self.roles['cups'],
+                    plan=self.roles['plan'], tubes=self.roles['tubes'], cups=self.roles['cups'],
                     source='VLM_validated_plan', baseline='master-thesis-workspace@7f1d398'))
         self.announce('VLM plan: ' + ' -> '.join(self.plan_stages), event='plan_accepted',
-                      stages=self.plan_stages, tube=self.roles['tube'], cups=self.roles['cups'])
+                      stages=self.plan_stages, tubes=self.roles['tubes'], cups=self.roles['cups'])
         self.tracking_ids = self.roles['ids']
-        tube = self.roles['tube']
         return [dict(keypoint_index=tube['grasp_keypoint_id'], mask_id=tube['mask_id'],
-                     weight=1., object_name='tube_01')]
+                     weight=tube['weight'], object_name=tube['object_name']) for tube in self.roles['tubes']]
 
     def tracking_selection(self, selected):
         return self.roles['ids'], self.roles['mask_ids']
@@ -80,20 +86,43 @@ class InsertionExperiment(Experiment):
     def measured_shapes(self):
         if 'insert' not in self.plan_stages:
             return None
-        tube = self.roles['tube']
-        pairs = [(tube['tip_keypoint_id'], tube['top_keypoint_id']),
-                 (tube['axis_toward_tip_keypoint_id'], tube['axis_from_keypoint_id'])]
-        return dict(tube_mask_id=tube['mask_id'], cup_mask_ids=[cup['mask_id'] for cup in self.roles['cups']],
-                    tube_axis_ids=[list(pair) for pair in pairs if None not in pair])
+
+        def axis_ids(tube):
+            pairs = [(tube['tip_keypoint_id'], tube['top_keypoint_id']),
+                     (tube['axis_toward_tip_keypoint_id'], tube['axis_from_keypoint_id'])]
+            return [list(pair) for pair in pairs if None not in pair]
+
+        return dict(tubes=[dict(mask_id=tube['mask_id'], axis_ids=axis_ids(tube)) for tube in self.roles['tubes']],
+                    cup_mask_ids=[cup['mask_id'] for cup in self.roles['cups']])
 
     def bind_observation(self, frame, response):
         self.full_sample = observation(frame, response, self.tracking_ids)
         if 'insert' in self.plan_stages:
             self._remember_shapes(frame, response['payload']['shapes'])
         indexes = [self.tracking_ids.index(key) for key in self.ids]
-        # Only the tube goes to GraspNet. Its context cloud still includes neighbours.
+        # Only the tubes go to GraspNet. Their context cloud still includes neighbours.
         return dict(frame=frame, points=self.full_sample['points'][indexes],
                     masks=self.full_sample['masks'][indexes])
+
+    def grasp_sample(self, sample):
+        """A tube that is out of sight now does not keep the others from being grasped."""
+        def only(indexes):
+            return dict(sample, points=sample['points'][indexes], masks=sample['masks'][indexes])
+        usable = [index for index, name in enumerate(self.names)
+                  if name not in self.not_offered and usable_observation(only([index]))]
+        if not usable:
+            return None
+        return dict(only(usable), ids=[self.ids[index] for index in usable],
+                    names=[self.names[index] for index in usable])
+
+    def install_grasps(self, sample, grasps):
+        super().install_grasps(sample, grasps)
+        offered = {grasp['keypoint_index'] for grasp in grasps}
+        without = [name for key, name in zip(self.ids, self.names)
+                   if key not in offered and name not in self.not_offered]
+        if without:
+            self.announce('No grasp now for ' + ', '.join(without) + '; steer to the others or press B to try again.',
+                          event='tubes_without_grasp', tubes=without)
 
     def check(self, frame):
         super().check(frame)
@@ -101,7 +130,7 @@ class InsertionExperiment(Experiment):
                       'grasp-to-insertion handoff and physical insertion are not tested.')
 
     def _remember_shapes(self, frame, shapes):
-        """Keep the cups' openings, and the free tube's axis until the hand closes."""
+        """Keep the cups' openings, and the free tubes' axes until the hand closes."""
         self.shapes = shapes
         for cup in self.roles['cups']:
             name, opening = cup['object_name'], shapes['cups'][str(cup['mask_id'])]
@@ -109,44 +138,67 @@ class InsertionExperiment(Experiment):
             if 'error' not in opening and track.add(dict(opening, center=np.array(opening['center']))):
                 self.log('cup_opening_accepted', cup=name, frame_id=frame['frame_id'],
                          opening={key: np.asarray(value).tolist() for key, value in track.value.items()})
-        seen = shapes['tube']
-        if self.stage != 'grasp' or 'error' in seen:
+        if self.stage != 'grasp':
             return
         reference = dict(frame_id=frame['frame_id'], captured_at=frame['captured_at'], source='rgbd')
-        if len(self.tube_views) < TUBE_VIEWS:
-            self.tube_views.append(seen)
-            if len(self.tube_views) == TUBE_VIEWS:
-                self.tube = dict(reference, **{key: np.median([view[key] for view in self.tube_views], axis=0).tolist()
-                                               for key in seen})
-        elif (frame['captured_at'] > self.tube['captured_at']
-                and abs(seen['length_m']-self.tube['length_m']) <= TUBE_LENGTH_TOLERANCE_M):
-            self.tube.update(reference, tip=seen['tip'], top=seen['top'])
-            self.tube.pop('ends_in_ee_m', None)
+        for role in self.roles['tubes']:
+            name, seen = role['object_name'], shapes['tubes'][str(role['mask_id'])]
+            if 'error' in seen:
+                continue
+            tube, views = self.tubes.get(name), self.tube_views.setdefault(name, [])
+            if tube is None:
+                views.append(seen)
+                if len(views) == TUBE_VIEWS:
+                    self.tubes[name] = dict(reference, **{
+                        key: np.median([view[key] for view in views], axis=0).tolist() for key in seen})
+            elif (frame['captured_at'] > tube['captured_at']
+                    and abs(seen['length_m']-tube['length_m']) <= TUBE_LENGTH_TOLERANCE_M):
+                tube.update(reference, tip=seen['tip'], top=seen['top'])
+                tube.pop('ends_in_ee_m', None)
 
     def _missing_shapes(self):
-        """Why insertion cannot be planned yet; empty when everything is measured."""
-        missing = [] if self.tube is not None else [f"tube: {self.shapes['tube'].get('error', 'measuring')}"]
-        return missing+[
-            f"{cup['object_name']}: {self.shapes['cups'][str(cup['mask_id'])].get('error', 'measuring')}"
-            for cup in self.roles['cups'] if self.cup_tracks[cup['object_name']].value is None]
+        """Why insertion cannot be planned yet, by object; empty when everything is measured."""
+        missing = {tube['object_name']: self.shapes['tubes'][str(tube['mask_id'])].get('error', 'measuring')
+                   for tube in self.roles['tubes'] if tube['object_name'] not in self.tubes}
+        missing.update({cup['object_name']: self.shapes['cups'][str(cup['mask_id'])].get('error', 'measuring')
+                        for cup in self.roles['cups'] if self.cup_tracks[cup['object_name']].value is None})
+        return missing
+
+    def _offer_tubes(self, openings):
+        """Leave out tubes that could not be measured or do not fit a cup, unless none is left."""
+        self.not_offered = self._missing_shapes()
+        for name, tube in self.tubes.items():
+            try:
+                check_openings(openings, tube['tip_radius_m'])
+            except ValueError as error:
+                self.not_offered[name] = str(error)
+        reasons = '; '.join(f'{name}: {reason}' for name, reason in self.not_offered.items())
+        if len(self.not_offered) == len(self.roles['tubes']):
+            raise ValueError('No tube can be inserted; '+reasons)
+        if reasons:
+            self.announce('Not offered for grasping: '+reasons, event='tubes_not_offered', tubes=self.not_offered)
 
     def plan_initial_grasps(self):
         if 'insert' in self.plan_stages:
             deadline = time.monotonic()+SHAPE_WAIT_S
             while missing := self._missing_shapes():
                 if time.monotonic() > deadline:
-                    raise RuntimeError('Cannot measure the scene for insertion; '+'; '.join(missing))
+                    if self.tubes and not any(track.value is None for track in self.cup_tracks.values()):
+                        break  # Go on with the tubes that were measured.
+                    raise RuntimeError('Cannot measure the scene for insertion; '+'; '.join(
+                        f'{name}: {reason}' for name, reason in missing.items()))
                 previous = self.full_sample['frame']['frame_id']
                 frame = self.wait(lambda: (f if (f := self.camera.latest()) is not None
                                            and f['frame_id'] > previous else None), 'Waiting for next RGB-D')
                 tracked = self.exchange(self.vision, 'track', frame_payload(frame), frame['arrays'],
-                                        'Measuring tube and cups; keep the view clear')
+                                        'Measuring tubes and cups; keep the view clear')
                 self.sample = self.bind_observation(frame, tracked)
             openings = {name: track.value for name, track in self.cup_tracks.items()}
-            check_openings(openings, self.tube['tip_radius_m'])
+            self._offer_tubes(openings)
             atomic_json(self.directory/'initial-insertion-geometry.json', dict(
-                tube=self.tube, cups={name: {key: np.asarray(value).tolist() for key, value in opening.items()}
-                                      for name, opening in openings.items()}))
+                tubes=self.tubes, not_offered=self.not_offered,
+                cups={name: {key: np.asarray(value).tolist() for key, value in opening.items()}
+                      for name, opening in openings.items()}))
         super().plan_initial_grasps()
 
     def _accept_b_replan(self, snapshot, feedback):
@@ -191,19 +243,21 @@ class InsertionExperiment(Experiment):
         # B holds the wrist and sends no open command. Until the tube is seen
         # whole again, it is where the hand holds it, not at the pickup site.
         ends = self.insertion.held_endpoints(snapshot['pose'])
-        self.tube.update(tip=ends[0].tolist(), top=ends[1].tolist(), captured_at=self.replan_requested_at,
-                         source='held_fk_at_replan', ends_in_ee_m=self.insertion.local_ends.tolist())
+        self.tubes[self.held].update(
+            tip=ends[0].tolist(), top=ends[1].tolist(), captured_at=self.replan_requested_at,
+            source='held_fk_at_replan', ends_in_ee_m=self.insertion.local_ends.tolist())
 
-    def _start_insertion(self, snapshot, stamp):
+    def _start_insertion(self, snapshot, stamp, selected):
         self.insertion_requested_at = time.monotonic()
-        self.announce('Gripper action finished; binding the held tube to the measured wrist.',
-                      event='insertion_handoff_started',
+        self.held = self.names[self.ids.index(self.grasps[selected]['keypoint_index'])]
+        self.announce(f'Gripper action finished; binding {self.held} to the measured wrist.',
+                      event='insertion_handoff_started', held=self.held,
                       grasp_verification='operator_judges_no_automatic_empty_check',
                       robot_gripper_command_sent=False)
         tool = self.grasps[0]['validation']  # The same hand geometry for every grasp.
         hand = matrix(snapshot['pose']) @ np.linalg.inv(matrix(tool['F_T_EE'])) @ matrix(tool['F_T_TCP'])
         pads, jaw = hand[:3, 3], hand[:3, 1]
-        tube, seating = dict(self.tube), None
+        tube, seating = dict(self.tubes[self.held]), None
         if 'ends_in_ee_m' in tube:
             wrist = np.asarray(snapshot['pose'])
             tube['tip'], tube['top'] = wrist[:3]+Rotation.from_quat(wrist[3:]).apply(tube['ends_in_ee_m'])
@@ -221,8 +275,8 @@ class InsertionExperiment(Experiment):
                             tube, snapshot['pose'], self.full_sample['frame']['arrays']['T_base_camera'][:3, 0],
                             pads, jaw)
         self.handoff_count += 1
-        scene.update(tube_seating=seating, closed_at=self.insertion_requested_at, robot_received_at=stamp,
-                     insertion_speed_m_s=self.insertion_speed,
+        scene.update(held=self.held, tube_seating=seating, closed_at=self.insertion_requested_at,
+                     robot_received_at=stamp, insertion_speed_m_s=self.insertion_speed,
                      tube_reference={key: tube[key] for key in ('frame_id', 'captured_at', 'source')},
                      physical_grasp_validated=False)
         self.insertion = InsertionControl(scene, self.bounds_min, self.bounds_max, self.insertion_speed)
@@ -259,7 +313,7 @@ class InsertionExperiment(Experiment):
         if self.stage == 'grasp':
             result = super().compute_target(state, snapshot, feedback, period)
             if result['phase'] == 'grasp_complete' and self.args.live and 'insert' in self.plan_stages:
-                self._start_insertion(snapshot, stamp)
+                self._start_insertion(snapshot, stamp, result['selected'])
                 result.update(phase=self.controller.phase, pose=np.asarray(snapshot['pose']).copy(), gripper=None)
             return result
         self._use_new_view()
@@ -289,12 +343,13 @@ class InsertionExperiment(Experiment):
             return
         self.last_target_frame = frame['frame_id']
         stamp, wrist = min(self.pose_history, key=lambda item: abs(item[0]-frame['captured_at']))
-        tube = self.shapes['tube']
+        mask = next(tube['mask_id'] for tube in self.roles['tubes'] if tube['object_name'] == self.held)
+        tube = self.shapes['tubes'][str(mask)]
         used = ('error' not in tube and abs(stamp-frame['captured_at']) <= PAIRED_POSE_AGE_S
                 and self.insertion.see_tube(tube, wrist))
         self.log('insertion_observation', frame_id=frame['frame_id'],
                  age_s=time.monotonic()-frame['captured_at'], paired_robot_received_at=stamp,
-                 paired_pose=wrist.tolist(), tube=tube, tube_used=used, cups=self.shapes['cups'],
+                 paired_pose=wrist.tolist(), held=self.held, tube=tube, tube_used=used, cups=self.shapes['cups'],
                  accepted_openings={name: track.value['center'].tolist() for name, track in self.cup_tracks.items()})
 
     def display_state(self, state=None):
@@ -307,14 +362,19 @@ class InsertionExperiment(Experiment):
                 outlines.append(track.value['center']+track.value['radius_m']*np.column_stack(
                     (np.cos(angle), np.sin(angle), np.zeros(25))))
                 markers.append((name+' opening', track.value['center']))
-        ends = self.tube and (self.tube['tip'], self.tube['top'])
+        tubes = {name: (tube['tip'], tube['top']) for name, tube in self.tubes.items() if name not in self.not_offered}
         if self.insertion is not None:
-            ends = self.insertion.held_endpoints(self.pose_history[-1][1])
-        if ends is not None:
+            tubes = {self.held: self.insertion.held_endpoints(self.pose_history[-1][1])}
+        for name, ends in tubes.items():
             outlines.append(ends)
-            markers += [('tube tip', ends[0]), ('tube top', ends[1])]
+            markers += [(name+' tip', ends[0]), (name+' top', ends[1])]
         value.update(markers=markers, outlines=outlines)
         if self.stage == 'grasp':
+            if self.grasps:  # Tubes without a grasp cannot be chosen, so they show no intent.
+                indexes = [self.ids.index(grasp['keypoint_index']) for grasp in self.grasps]
+                value.update(ids=[self.ids[index] for index in indexes], points=self.sample['points'][indexes])
+                if value['confidence'] is not None and len(value['confidence']) != len(indexes):
+                    value['confidence'] = None  # Still the result from before these grasps were installed.
             if self.result.get('phase') == 'grasp_complete':
                 value['status'] = ('Grasp action finished; next VLM stage: insert' if 'insert' in self.plan_stages
                                    else 'VLM pick stage complete; human judges grasp; B recomputes grasps')

@@ -29,13 +29,24 @@ def fixture(cup_count=1):
         members[str(20 + index)] = list(ids)
         cups.append(dict(mask_id=20 + index, mouth_keypoint_ids=list(ids), weight=index + 1))
     proposal = dict(frame_id=100, candidates=points, mask_members=members)
-    value = dict(status="ok", tube=dict(mask_id=10, grasp_keypoint_id=2,
+    value = dict(status="ok", tubes=[dict(mask_id=10, weight=1., grasp_keypoint_id=2,
                  axis_from_keypoint_id=0, axis_toward_tip_keypoint_id=1,
-                 tip_keypoint_id=1, top_keypoint_id=0),
+                 tip_keypoint_id=1, top_keypoint_id=0)],
                  cups=cups, note="Measured roles")
     arrays = dict(rgb=np.zeros((32, 64, 3), dtype=np.uint8),
                   numbered_rgb=np.full((32, 64, 3), 30, dtype=np.uint8))
     return proposal, value, arrays
+
+
+def add_tube(proposal, value, *, mask=11, column=40, weight=1.):
+    """A second tube to the right of the first one in the image."""
+    first = len(proposal["candidates"])
+    proposal["candidates"] += [dict(id=first + index, world=[.30, -.2, z], pixel_rc=[3, column + index])
+                               for index, z in enumerate((.2, .1, .15))]
+    proposal["mask_members"][str(mask)] = [first, first + 1, first + 2]
+    value["tubes"].append(dict(mask_id=mask, weight=weight, grasp_keypoint_id=first + 2,
+                               axis_from_keypoint_id=first, axis_toward_tip_keypoint_id=first + 1,
+                               tip_keypoint_id=first + 1, top_keypoint_id=first))
 
 
 def response(value, **overrides):
@@ -47,11 +58,11 @@ def response(value, **overrides):
 
 def plan_from_roles(value, *, pick_only=False):
     """The model's answer that names the same keypoints."""
-    tube = value["tube"]
     subtasks = [dict(type="grasp", candidates=[dict(
-        object=tube["mask_id"], weight=1., grasp_point=tube["grasp_keypoint_id"],
+        object=tube["mask_id"], weight=tube["weight"], grasp_point=tube["grasp_keypoint_id"],
         moving_point=None if pick_only else tube["tip_keypoint_id"],
-        up_axis=[tube["axis_toward_tip_keypoint_id"], tube["axis_from_keypoint_id"]], front_axis=None)])]
+        up_axis=[tube["axis_toward_tip_keypoint_id"], tube["axis_from_keypoint_id"]], front_axis=None)
+        for tube in value["tubes"]])]
     if not pick_only:
         subtasks.append(dict(type="interact", goal_point="inside", goal_axis="upright", candidates=[
             dict(object=cup["mask_id"], weight=cup["weight"], target_points=list(cup["mouth_keypoint_ids"]))
@@ -63,13 +74,13 @@ class ValidateInsertionRolesTest(unittest.TestCase):
     def test_one_cup_and_aligned_tracking_ownership(self):
         proposal, value, _ = fixture()
         selected = semantic.validate_geometry_roles(value, proposal)
-        self.assertEqual(selected["tube"], value["tube"])
+        self.assertEqual(selected["tubes"], [dict(value["tubes"][0], object_name="tube_01")])
         self.assertEqual(selected["cups"][0]["object_name"], "cup_01")
         self.assertEqual(selected["cups"][0]["weight"], 1.)
-        self.assertEqual(set(selected), {"tube", "cups", "ids", "mask_ids"})
+        self.assertEqual(set(selected), {"tubes", "cups", "ids", "mask_ids"})
         self.assertEqual(selected["ids"], [2, 0, 1, 3, 4, 5, 6])
         self.assertEqual(selected["mask_ids"], [10, 10, 10, 20, 20, 20, 20])
-        self.assertNotIn(selected["tube"]["mask_id"], [cup["mask_id"] for cup in selected["cups"]])
+        self.assertNotIn(selected["tubes"][0]["mask_id"], [cup["mask_id"] for cup in selected["cups"]])
 
     def test_many_cups_image_order_and_normalized_weights(self):
         for count in (2, 3, 5):
@@ -85,18 +96,18 @@ class ValidateInsertionRolesTest(unittest.TestCase):
 
     def test_grasp_can_reuse_axis_anchor(self):
         proposal, value, _ = fixture()
-        value["tube"]["grasp_keypoint_id"] = 0
+        value["tubes"][0]["grasp_keypoint_id"] = 0
         selected = semantic.validate_geometry_roles(value, proposal)
         self.assertEqual(selected["ids"][:2], [0, 1])
         self.assertEqual(len(selected["ids"]), 6)
 
     def test_unselected_tube_ends_remain_null_for_explicit_runtime_fallback(self):
         proposal, value, _ = fixture()
-        value["tube"]["tip_keypoint_id"] = None
-        value["tube"]["top_keypoint_id"] = None
+        value["tubes"][0]["tip_keypoint_id"] = None
+        value["tubes"][0]["top_keypoint_id"] = None
         selected = semantic.validate_geometry_roles(value, proposal)
-        self.assertIsNone(selected["tube"]["tip_keypoint_id"])
-        self.assertIsNone(selected["tube"]["top_keypoint_id"])
+        self.assertIsNone(selected["tubes"][0]["tip_keypoint_id"])
+        self.assertIsNone(selected["tubes"][0]["top_keypoint_id"])
         self.assertNotIn(None, selected["ids"])
 
     def test_visible_endpoints_are_tracked_with_their_owner(self):
@@ -106,7 +117,7 @@ class ValidateInsertionRolesTest(unittest.TestCase):
             dict(id=tip, world=[.20, -.2, .09], pixel_rc=[5, 3]),
             dict(id=top, world=[.20, -.2, .21], pixel_rc=[1, 3])])
         proposal["mask_members"]["10"].extend([tip, top])
-        value["tube"].update(tip_keypoint_id=tip, top_keypoint_id=top)
+        value["tubes"][0].update(tip_keypoint_id=tip, top_keypoint_id=top)
         selected = semantic.validate_geometry_roles(value, proposal)
         owners = dict(zip(selected["ids"], selected["mask_ids"]))
         self.assertEqual([owners[key] for key in (tip, top)], [10, 10])
@@ -117,7 +128,7 @@ class ValidateInsertionRolesTest(unittest.TestCase):
         for changes in (dict(tip_keypoint_id=3), dict(top_keypoint_id=900),
                         dict(tip_keypoint_id=True), dict(tip_keypoint_id=0)):
             value = copy.deepcopy(valid)
-            value["tube"].update(changes)
+            value["tubes"][0].update(changes)
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 semantic.validate_geometry_roles(value, proposal)
 
@@ -131,8 +142,8 @@ class ValidateInsertionRolesTest(unittest.TestCase):
 
     def test_missing_objects_and_insufficient_evidence(self):
         proposal, valid, _ = fixture()
-        for changes in (dict(tube=None), dict(cups=[]),
-                        dict(status="insufficient_evidence", tube=None, cups=[], note="No tube")):
+        for changes in (dict(tubes=None), dict(tubes=[]), dict(cups=[]),
+                        dict(status="insufficient_evidence", tubes=[], cups=[], note="No tube")):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 semantic.validate_geometry_roles(dict(valid, **changes), proposal)
 
@@ -141,7 +152,7 @@ class ValidateInsertionRolesTest(unittest.TestCase):
         for field, replacement in (("mask_id", 900), ("grasp_keypoint_id", 900),
                                    ("grasp_keypoint_id", 3), ("grasp_keypoint_id", True)):
             value = copy.deepcopy(valid)
-            value["tube"][field] = replacement
+            value["tubes"][0][field] = replacement
             with self.subTest(field=field, replacement=replacement), self.assertRaises(ValueError):
                 semantic.validate_geometry_roles(value, proposal)
 
@@ -180,14 +191,15 @@ class ValidateInsertionRolesTest(unittest.TestCase):
             with self.subTest(world=world), self.assertRaises(ValueError):
                 semantic.validate_geometry_roles(value, proposal)
         proposal, value, _ = fixture()
-        value["tube"]["axis_toward_tip_keypoint_id"] = 0
+        value["tubes"][0]["axis_toward_tip_keypoint_id"] = 0
         with self.assertRaisesRegex(ValueError, "axis anchors"):
             semantic.validate_geometry_roles(value, proposal)
 
     def test_short_nonzero_tube_axis_has_no_four_centimeter_gate(self):
         proposal, value, _ = fixture()
         proposal["candidates"][1]["world"] = [.201, -.2, .2]
-        self.assertEqual(semantic.validate_geometry_roles(value, proposal)["tube"], value["tube"])
+        self.assertEqual(semantic.validate_geometry_roles(value, proposal)["tubes"],
+                         [dict(value["tubes"][0], object_name="tube_01")])
 
     def test_functional_cup_estimates_do_not_require_circle_horizontal_size_or_coverage(self):
         for variant in ("collinear", "tilted", "tiny", "huge", "one_point", "two_points"):
@@ -234,7 +246,7 @@ class CompilePlanTest(unittest.TestCase):
         self.assertEqual(result["cups"], [])
         self.assertEqual(result["ids"], [2, 0, 1])
         self.assertEqual(result["mask_ids"], [10, 10, 10])
-        self.assertIsNone(result["tube"]["tip_keypoint_id"])
+        self.assertIsNone(result["tubes"][0]["tip_keypoint_id"])
         self.assertEqual(result["plan"], plan)
 
     def test_answer_binds_the_roles_that_the_controllers_read(self):
@@ -243,7 +255,7 @@ class CompilePlanTest(unittest.TestCase):
         plan["subtasks"][1]["candidates"].reverse()
         result = semantic.compile_plan(plan, proposal)
         self.assertEqual(result["stages"], ["pick", "insert"])
-        self.assertEqual(result["tube"], roles["tube"])
+        self.assertEqual(result["tubes"], [dict(roles["tubes"][0], object_name="tube_01")])
         self.assertEqual([cup["object_name"] for cup in result["cups"]], ["cup_01", "cup_02", "cup_03"])
         self.assertAlmostEqual(result["cups"][2]["weight"], .5)
         by_mask = {cup["mask_id"]: cup["weight"] for cup in result["cups"]}
@@ -259,14 +271,35 @@ class CompilePlanTest(unittest.TestCase):
         pour["subtasks"][0]["candidates"][0]["front_axis"] = [0, 2]
         place = copy.deepcopy(base)
         place["subtasks"][1]["goal_point"] = "on"
-        two = copy.deepcopy(base)
-        two["subtasks"][0]["candidates"] *= 2
         longer = copy.deepcopy(base)
         longer["subtasks"].append(copy.deepcopy(base["subtasks"][1]))
         for plan, reason in ((pour, r"goal above \+ tilted"), (place, r"goal on \+ upright"),
-                             (two, "2 objects to grasp"), (longer, "grasp -> interact -> interact")):
+                             (longer, "grasp -> interact -> interact")):
             with self.subTest(reason=reason), \
                     self.assertRaisesRegex(ValueError, "cannot execute it yet: .*" + reason):
+                semantic.compile_plan(plan, proposal)
+
+    def test_every_object_that_fits_the_task_stays_a_candidate_to_grasp(self):
+        proposal, roles, _ = fixture(2)
+        add_tube(proposal, roles, weight=3.)
+        plan = plan_from_roles(roles)
+        plan["subtasks"][0]["candidates"].reverse()
+        result = semantic.compile_plan(plan, proposal)
+        self.assertEqual([(tube["object_name"], tube["mask_id"], tube["weight"]) for tube in result["tubes"]],
+                         [("tube_01", 10, .25), ("tube_02", 11, .75)])
+        self.assertEqual(result["ids"], [2, 0, 1, 13, 11, 12, 3, 4, 5, 6, 7, 8, 9, 10])
+        self.assertEqual(result["mask_ids"], [10] * 3 + [11] * 3 + [20] * 4 + [21] * 4)
+        self.assertEqual(result["stages"], ["pick", "insert"])
+
+    def test_candidates_to_grasp_cannot_be_one_object_twice_or_borrow_points(self):
+        proposal, roles, _ = fixture()
+        add_tube(proposal, roles)
+        twice, borrowed, no_tip = (plan_from_roles(roles) for _ in range(3))
+        twice["subtasks"][0]["candidates"][1] = copy.deepcopy(twice["subtasks"][0]["candidates"][0])
+        borrowed["subtasks"][0]["candidates"][1]["grasp_point"] = 2
+        no_tip["subtasks"][0]["candidates"][1]["moving_point"] = None
+        for plan, reason in ((twice, "distinct"), (borrowed, "ownership"), (no_tip, "needs a moving_point")):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
                 semantic.compile_plan(plan, proposal)
 
     def test_an_object_must_be_grasped_before_it_interacts(self):

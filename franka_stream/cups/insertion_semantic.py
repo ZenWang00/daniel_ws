@@ -139,14 +139,25 @@ def _unique_json_keys(pairs):
     return value
 
 
+def _order_and_normalize(objects, prefix, pixels):
+    """Name objects once by their place in the image, not by model order, and normalize weights."""
+    objects.sort(key=lambda item: (*pixels(item)[::-1], item["mask_id"]))
+    total = sum(item["weight"] for item in objects)
+    if objects and not np.isfinite(total):
+        raise ValueError("Semantic weight total must be finite")
+    for index, item in enumerate(objects, 1):
+        item["object_name"] = f"{prefix}_{index:02d}"
+        item["weight"] /= total
+
+
 def validate_geometry_roles(value, proposal, *, require_cups=True):
     """Return owned functional roles; ``ids`` and ``mask_ids`` align for tracking.
 
-    Multiple selected points intentionally share the same physical-object mask.
-    Tube roles may reuse an observed point; different objects cannot share points.
-    Cup names are assigned once in initial image order and weights normalized.
+    Any number of tubes to grasp and of cups is possible. Multiple selected
+    points intentionally share the same physical-object mask. Tube roles may
+    reuse an observed point; different objects cannot share points or masks.
     """
-    if not isinstance(value, dict) or set(value) != {"status", "tube", "cups", "note"}:
+    if not isinstance(value, dict) or set(value) != {"status", "tubes", "cups", "note"}:
         raise ValueError("Unexpected insertion semantic response fields")
     if not isinstance(value["note"], str):
         raise ValueError("Insertion semantic note must be text")
@@ -159,14 +170,9 @@ def validate_geometry_roles(value, proposal, *, require_cups=True):
             raise ValueError("Proposal keypoint IDs must be distinct integers")
         points[key] = point
     members = {int(mask): set(keys) for mask, keys in proposal["mask_members"].items()}
-    tube = value["tube"]
     tube_keys = ("grasp_keypoint_id", "axis_from_keypoint_id", "axis_toward_tip_keypoint_id")
     endpoint_keys = ("tip_keypoint_id", "top_keypoint_id")
-    if not isinstance(tube, dict) or set(tube) != {"mask_id", *tube_keys, *endpoint_keys}:
-        raise ValueError("Exactly one tube with grasp and axis roles is required")
-    cups = value["cups"]
-    if not isinstance(cups, list) or (require_cups and not cups):
-        raise ValueError("At least one cup opening must be selected")
+    owners = {}
 
     def owned_point(key, mask):
         if (type(mask) is not int or mask not in members or type(key) is not int
@@ -179,57 +185,61 @@ def validate_geometry_roles(value, proposal, *, require_cups=True):
             raise ValueError("Selected keypoint geometry must be finite 3D world and 2D image coordinates")
         return world
 
-    tube_ids = [tube[key] for key in tube_keys]
-    tube_world = [owned_point(key, tube["mask_id"]) for key in tube_ids]
-    if (tube_ids[1] == tube_ids[2]
-            or np.linalg.norm(tube_world[2] - tube_world[1]) < 1e-6):
-        raise ValueError("Tube axis anchors must be distinct with a nonzero direction")
-    for role in endpoint_keys:
-        if tube[role] is not None:
-            owned_point(tube[role], tube["mask_id"])
-            tube_ids.append(tube[role])
-    if (tube["tip_keypoint_id"] is not None
-            and tube["tip_keypoint_id"] == tube["top_keypoint_id"]):
-        raise ValueError("Opposite tube endpoint references must use distinct keypoints")
-    owners = {key: tube["mask_id"] for key in tube_ids}
-    used_masks = {tube["mask_id"]}
-    output = []
+    def claim(item, keys):
+        mask, weight = item["mask_id"], item["weight"]
+        if type(weight) not in (int, float) or not np.isfinite(weight) or weight <= 0:
+            raise ValueError("Semantic weights must be finite and positive")
+        if type(mask) is not int or mask in owners.values():
+            raise ValueError("Whole-object masks must be distinct")
+        if any(key in owners for key in keys):
+            raise ValueError("Functional keypoint is used by another object")
+        owners.update((key, mask) for key in keys)
+
+    tubes = value["tubes"]
+    if not isinstance(tubes, list) or not tubes:
+        raise ValueError("At least one tube with grasp and axis roles is required")
+    selected_tubes = []
+    for tube in tubes:
+        if not isinstance(tube, dict) or set(tube) != {"mask_id", "weight", *tube_keys, *endpoint_keys}:
+            raise ValueError("A tube requires mask_id, weight, grasp, axis and end roles")
+        keys = [tube[role] for role in tube_keys]
+        world = [owned_point(key, tube["mask_id"]) for key in keys]
+        if keys[1] == keys[2] or np.linalg.norm(world[2] - world[1]) < 1e-6:
+            raise ValueError("Tube axis anchors must be distinct with a nonzero direction")
+        for role in endpoint_keys:
+            if tube[role] is not None:
+                owned_point(tube[role], tube["mask_id"])
+                keys.append(tube[role])
+        if tube["tip_keypoint_id"] is not None and tube["tip_keypoint_id"] == tube["top_keypoint_id"]:
+            raise ValueError("Opposite tube endpoint references must use distinct keypoints")
+        claim(tube, keys)
+        selected_tubes.append(dict(tube, weight=float(tube["weight"])))
+
+    cups = value["cups"]
+    if not isinstance(cups, list) or (require_cups and not cups):
+        raise ValueError("At least one cup opening must be selected")
+    selected_cups = []
     for cup in cups:
         if not isinstance(cup, dict) or set(cup) != {"mask_id", "mouth_keypoint_ids", "weight"}:
             raise ValueError("A cup requires mask_id, mouth_keypoint_ids and weight")
-        mask, weight = cup["mask_id"], cup["weight"]
-        if type(mask) is not int or mask in used_masks:
-            raise ValueError("Tube and cup whole-object masks must be distinct")
         keys = cup["mouth_keypoint_ids"]
         if (not isinstance(keys, list) or not keys
                 or any(type(key) is not int for key in keys) or len(set(keys)) != len(keys)):
             raise ValueError("Target points require a nonempty list of distinct keypoint IDs")
         for key in keys:
-            owned_point(key, mask)
-            if key in owners:
-                raise ValueError("Cup functional keypoint is used by another object")
-        if type(weight) not in (int, float) or not np.isfinite(weight) or weight <= 0:
-            raise ValueError("Cup semantic weights must be finite and positive")
-        owners.update((key, mask) for key in keys)
-        used_masks.add(mask)
-        output.append(dict(mask_id=mask, mouth_keypoint_ids=list(keys), weight=float(weight)))
-    for mask in used_masks:
+            owned_point(key, cup["mask_id"])
+        claim(cup, keys)
+        selected_cups.append(dict(cup, mouth_keypoint_ids=list(keys), weight=float(cup["weight"])))
+    for mask in set(owners.values()):
         if any(key in members[mask] and owner != mask for key, owner in owners.items()):
             raise ValueError("Selected object masks contain another object's selected keypoint")
-    total = sum(cup["weight"] for cup in output)
-    if output and (not np.isfinite(total) or total <= 0):
-        raise ValueError("Cup semantic weight total must be finite and positive")
-    # Use the mean selected mouth-reference pixel, not model order or mask numbering.
-    output.sort(key=lambda cup: (*np.mean([points[key]["pixel_rc"]
-                     for key in cup["mouth_keypoint_ids"]], axis=0)[::-1], cup["mask_id"]))
-    for index, cup in enumerate(output, 1):
-        cup["object_name"] = f"cup_{index:02d}"
-        cup["weight"] /= total
-    ids = list(tube_ids)
-    for cup in output:
-        ids.extend(cup["mouth_keypoint_ids"])
-    ids = list(dict.fromkeys(ids))
-    return dict(tube=dict(tube), cups=output, ids=ids, mask_ids=[owners[key] for key in ids])
+    _order_and_normalize(selected_tubes, "tube", lambda tube: points[tube["grasp_keypoint_id"]]["pixel_rc"])
+    _order_and_normalize(selected_cups, "cup", lambda cup: np.mean(
+        [points[key]["pixel_rc"] for key in cup["mouth_keypoint_ids"]], axis=0))
+    ids = [tube[role] for tube in selected_tubes for role in (*tube_keys, *endpoint_keys)]
+    ids += [key for cup in selected_cups for key in cup["mouth_keypoint_ids"]]
+    ids = list(dict.fromkeys(key for key in ids if key is not None))
+    return dict(tubes=selected_tubes, cups=selected_cups, ids=ids, mask_ids=[owners[key] for key in ids])
 
 
 def _exact_fields(value, expected, name):
@@ -269,13 +279,11 @@ def _check_subtasks(subtasks):
 
 
 def _check_executable(subtasks):
-    """What the real robot can do today: grasp one object, then put it upright into one target."""
+    """What the real robot can do today: grasp an object, then put it upright into a target."""
     reasons = []
     kinds = [subtask["type"] for subtask in subtasks]
     if kinds not in (["grasp"], ["grasp", "interact"]):
         reasons.append("subtask order " + " -> ".join(kinds))
-    if len(subtasks[0]["candidates"]) != 1:
-        reasons.append(f"a choice between {len(subtasks[0]['candidates'])} objects to grasp")
     for subtask in subtasks:
         if subtask["type"] == "interact" and (subtask["goal_point"], subtask["goal_axis"]) != ("inside", "upright"):
             reasons.append(f"goal {subtask['goal_point']} + {subtask['goal_axis']}")
@@ -297,24 +305,25 @@ def compile_plan(value, proposal):
     subtasks = value["subtasks"]
     _check_subtasks(subtasks)
     _check_executable(subtasks)
-    held = subtasks[0]["candidates"][0]
-    low, high = held["up_axis"]
-    moving = held["moving_point"] if len(subtasks) == 2 else None
-    if len(subtasks) == 2 and moving is None:
-        raise ValueError("The held object needs a moving_point to reach a goal")
-    if moving is not None and moving == high:
-        raise ValueError("moving_point must lie at the lower end of up_axis to go into the target upright")
-    tube = dict(mask_id=held["object"], grasp_keypoint_id=held["grasp_point"],
-                axis_from_keypoint_id=high, axis_toward_tip_keypoint_id=low,
-                tip_keypoint_id=moving, top_keypoint_id=high)
+    members = {int(mask): set(keys) for mask, keys in proposal["mask_members"].items()}
+    tubes = []
+    for held in subtasks[0]["candidates"]:
+        low, high = held["up_axis"]
+        moving = held["moving_point"] if len(subtasks) == 2 else None
+        if len(subtasks) == 2 and moving is None:
+            raise ValueError("The held object needs a moving_point to reach a goal")
+        if moving is not None and moving == high:
+            raise ValueError("moving_point must lie at the lower end of up_axis to go into the target upright")
+        if held["front_axis"] is not None and any(
+                type(key) is not int or key not in members.get(held["object"], ()) for key in held["front_axis"]):
+            raise ValueError("Selected mask/keypoint is absent or has wrong ownership")
+        tubes.append(dict(mask_id=held["object"], weight=held["weight"], grasp_keypoint_id=held["grasp_point"],
+                          axis_from_keypoint_id=high, axis_toward_tip_keypoint_id=low,
+                          tip_keypoint_id=moving, top_keypoint_id=high))
     cups = [dict(mask_id=target["object"], mouth_keypoint_ids=target["target_points"], weight=target["weight"])
             for subtask in subtasks[1:] for target in subtask["candidates"]]
-    roles = validate_geometry_roles(dict(status="ok", tube=tube, cups=cups, note=value["note"]),
+    roles = validate_geometry_roles(dict(status="ok", tubes=tubes, cups=cups, note=value["note"]),
                                     proposal, require_cups=len(subtasks) == 2)
-    if held["front_axis"] is not None:
-        members = {int(mask): set(keys) for mask, keys in proposal["mask_members"].items()}
-        if any(type(key) is not int or key not in members[held["object"]] for key in held["front_axis"]):
-            raise ValueError("Selected mask/keypoint is absent or has wrong ownership")
     plan = deepcopy(value)
     for subtask in plan["subtasks"]:
         total = sum(candidate["weight"] for candidate in subtask["candidates"])

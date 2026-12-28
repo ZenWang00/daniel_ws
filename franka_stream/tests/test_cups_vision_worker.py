@@ -98,37 +98,47 @@ class VisionTests(unittest.TestCase):
         cup, cup_depth, pose = cup_view()
         tip, top = [.25, -.05, -.02], [.25, -.05, .18]
         tube, tube_depth, _ = tube_view(tip, top, pose=pose)
-        labels = np.where(tube, 1, np.where(cup, 2, 0)).astype(np.uint8)
-        arrays = dict(rgb=np.zeros((*SHAPE, 3), np.uint8), depth=np.minimum(cup_depth, tube_depth),
+        other_tip, other_top = [.25, .08, -.02], [.25, .08, .18]
+        other, other_depth, _ = tube_view(other_tip, other_top, pose=pose)
+        labels = np.where(tube, 1, np.where(cup, 2, np.where(other, 3, 0))).astype(np.uint8)
+        arrays = dict(rgb=np.zeros((*SHAPE, 3), np.uint8), depth=np.minimum.reduce([cup_depth, tube_depth, other_depth]),
                       intrinsic=INTRINSIC, T_base_camera=pose)
 
         class Scene(Models):
-            points = np.array([tip, top, [.42, .02, .06]])
+            points = np.array([tip, top, [.42, .02, .06], other_tip, other_top])
+
+            def segment(self, frame):
+                result = super().segment(frame)
+                return dict(result, masks=[*result["masks"], dict(mask_id=9, area_px=1, bbox_xywh=[0, 0, 1, 1])])
 
             def propose(self, frame, selected_mask_ids):
-                return dict(super().propose(frame, selected_mask_ids), mask_members={2: [5, 6], 7: [8]})
+                return dict(super().propose(frame, selected_mask_ids), mask_members={2: [5, 6], 7: [8], 9: [10, 11]})
 
             def track(self, frame):
                 return dict(frame_id=frame["frame_id"], captured_at=frame["captured_at"], ids=self.ids,
-                            points=self.points, masks=np.ones((3, *SHAPE), bool), labels=labels)
+                            points=self.points, masks=np.ones((5, *SHAPE), bool), labels=labels)
 
         worker = VisionWorker(Scene)
         first = dict(frame_id=1, captured_at=1.)
         metadata, _ = worker("segment", first, arrays)
-        worker("propose", dict(metadata, selected_mask_ids=[2, 7]), {})
-        request = dict(first, ids=[5, 6, 8], mask_ids=[2, 2, 7],
-                       shapes=dict(tube_mask_id=2, cup_mask_ids=[7], tube_axis_ids=[[5, 6]]))
+        worker("propose", dict(metadata, selected_mask_ids=[2, 7, 9]), {})
+        request = dict(first, ids=[5, 6, 8, 10, 11], mask_ids=[2, 2, 7, 9, 9],
+                       shapes=dict(tubes=[dict(mask_id=2, axis_ids=[[5, 6]]),
+                                          dict(mask_id=9, axis_ids=[[10, 11]])], cup_mask_ids=[7]))
         with self.assertRaisesRegex(ValueError, "tracked masks"):
-            worker("initialize", dict(request, shapes=dict(request["shapes"], cup_mask_ids=[9])), {})
+            worker("initialize", dict(request, shapes=dict(request["shapes"], cup_mask_ids=[4])), {})
         shapes = worker("initialize", request, {})[0]["shapes"]
         np.testing.assert_allclose(shapes["cups"]["7"]["center"], [.42, .02, .065], atol=.004)
-        np.testing.assert_allclose(shapes["tube"]["tip"], tip, atol=.005)
+        np.testing.assert_allclose(shapes["tubes"]["2"]["tip"], tip, atol=.005)
+        np.testing.assert_allclose(shapes["tubes"]["9"]["tip"], other_tip, atol=.005)
         json.dumps(shapes, allow_nan=False)
         labels[labels == 2] = 0
-        Scene.points = np.full((3, 3), np.nan)
+        Scene.points = np.full((5, 3), np.nan)
+        Scene.points[3:] = other_tip, other_top
         shapes = worker("track", dict(frame_id=2, captured_at=2.), arrays)[0]["shapes"]
         self.assertEqual(set(shapes["cups"]["7"]), {"error"})
-        self.assertEqual(shapes["tube"], dict(error="Tube keypoints are not visible"))
+        self.assertEqual(shapes["tubes"]["2"], dict(error="Tube keypoints are not visible"))
+        np.testing.assert_allclose(shapes["tubes"]["9"]["top"], other_top, atol=.005)
 
     def test_frame_conventions_fail_closed(self):
         payload, arrays = frame()

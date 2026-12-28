@@ -168,8 +168,9 @@ class VisionWorker:
                 raise ValueError("Select distinct original IDs with their owned masks")
             shapes = payload.get("shapes")
             if shapes is not None and (
-                    any(mask not in masks for mask in [shapes["tube_mask_id"], *shapes["cup_mask_ids"]])
-                    or any(key not in ids for pair in shapes["tube_axis_ids"] for key in pair)):
+                    any(mask not in masks for mask in [*(tube["mask_id"] for tube in shapes["tubes"]),
+                                                       *shapes["cup_mask_ids"]])
+                    or any(key not in ids for tube in shapes["tubes"] for pair in tube["axis_ids"] for key in pair)):
                 raise ValueError("Measured objects must be among the tracked masks and keypoints")
             self.measured = shapes
             self.object_ids = list(dict.fromkeys(masks))
@@ -213,7 +214,7 @@ class VisionWorker:
                         "points": points, "raw_points": raw_points, "masks": masks}
 
     def _shapes(self, view, points, result):
-        """Measure the tube and cups in this frame; an unusable view gives an error text."""
+        """Measure every tube and cup in this frame; an unusable view gives an error text."""
         if self.measured is None:
             return None
         labels = np.asarray(result["labels"])
@@ -229,10 +230,14 @@ class VisionWorker:
                 return dict(error="Shape measurement is not finite")
             return {key: np.asarray(value).tolist() for key, value in shape.items()}
 
-        ends = [points[[self.ids.index(key) for key in pair]] for pair in self.measured["tube_axis_ids"]]
-        ends = next((pair for pair in ends if np.isfinite(pair).all()), None)
-        return dict(tube=dict(error="Tube keypoints are not visible") if ends is None else
-                    measure(measure_tube, self.measured["tube_mask_id"], *ends),
+        def tube(mask_id, axis_ids):
+            pairs = [points[[self.ids.index(key) for key in pair]] for pair in axis_ids]
+            ends = next((pair for pair in pairs if np.isfinite(pair).all()), None)
+            if ends is None:
+                return dict(error="Tube keypoints are not visible")
+            return measure(measure_tube, mask_id, *ends)
+
+        return dict(tubes={str(item["mask_id"]): tube(**item) for item in self.measured["tubes"]},
                     cups={str(mask): measure(measure_opening, mask) for mask in self.measured["cup_mask_ids"]})
 
 

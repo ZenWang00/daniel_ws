@@ -70,6 +70,7 @@ def usable_observation(sample):
 
 class Experiment:
     cups_fixed_per_attempt = True
+    every_object_needs_a_grasp = True
 
     def __init__(self, args):
         self.task = TASK
@@ -312,16 +313,17 @@ class Experiment:
         validator = Validator(snapshot, self.bounds_min, self.bounds_max)
         if diagnostics is not None:
             diagnostics['validator_urdf_sha256'] = validator.urdf_sha256
-        grasps = select_grasps(rows, sample['frame']['arrays'], sample['masks'], self.ids,
-                              sample['points'], validator, object_names=self.names, diagnostics=diagnostics)
+        grasps = select_grasps(rows, sample['frame']['arrays'], sample['masks'], sample.get('ids', self.ids),
+                              sample['points'], validator, object_names=sample.get('names', self.names),
+                              diagnostics=diagnostics, require_all=self.every_object_needs_a_grasp)
         return grasps
 
     def prepare_detected(self, sample, detected, ids=None, names=None, check_only=False):
         """Persist matching/validation evidence on the existing preparation thread."""
         from .grasp_diagnostics import load_evidence, stage_memberships, save_candidate_image, save_selection
         self.validate_detection(sample['frame'], detected)
-        ids = self.ids if ids is None else ids
-        names = self.names if names is None else names
+        ids = sample.get('ids', self.ids) if ids is None else ids
+        names = sample.get('names', self.names) if names is None else names
         directory, inference, stages, source = load_evidence(self.directory, sample, detected)
         report = dict(source, schema_version=1, diagnostic_id=directory.name, status='analyzing',
                       ids=list(ids), object_names=list(names), inference_counts=inference['counts'],
@@ -348,6 +350,10 @@ class Experiment:
             report['validation_tested'] = bool(report['selection'].get('validator_call_order'))
             save_selection(directory, report)
 
+    def grasp_sample(self, sample):
+        """The objects of this view that grasps are generated for, or None to wait for another view."""
+        return sample if usable_observation(sample) else None
+
     @staticmethod
     def validate_detection(frame, detected):
         if any(detected['payload'].get(k) != frame[k] for k in ('frame_id', 'captured_at')):
@@ -364,8 +370,8 @@ class Experiment:
                        generation_point_counts=generation.sum(axis=1).tolist())
         self.detection_count += 1
         diagnostic_id = f"{'check' if self.args.check else 'attempt'}-{self.detection_count:04d}"
-        ids = self.ids if ids is None else ids
-        names = self.names if names is None else names
+        ids = sample.get('ids', self.ids) if ids is None else ids
+        names = sample.get('names', self.names) if names is None else names
         payload = frame_payload(sample['frame'], diagnostic_id=diagnostic_id,
                                 frame_sha256=rgbd_digest(sample['frame']), ids=list(ids), object_names=list(names),
                                 context=context, bounds_min=self.bounds_min.tolist(), bounds_max=self.bounds_max.tolist(),
@@ -387,12 +393,16 @@ class Experiment:
             if (requested_at is None or sample['frame']['captured_at'] <= requested_at
                     or sample['frame']['frame_id'] <= self.replan_frame_id):
                 raise RuntimeError('Manual replan requires a frame captured after B was pressed')
-            if [g.get('keypoint_index') for g in grasps] != self.ids:
+            kept = [g.get('keypoint_index') for g in grasps]
+            if (kept != [key for key in self.ids if key in kept]
+                    or (self.every_object_needs_a_grasp and len(kept) != len(self.ids))):
                 raise ValueError('Manual replan changed the original keypoint identities')
         # Only the original pre-motion opening may still be pending. Replanning
         # after closure never arms an automatic release on the next stick/A.
         ensure_open = self.args.live and (first or self.controller._needs_open)
-        self.controller = Controller(grasps, self.weights, sample['frame']['arrays']['T_base_camera'][:3, 0],
+        weights = (self.weights if len(grasps) == len(self.ids) else
+                   [self.weights[self.ids.index(grasp['keypoint_index'])] for grasp in grasps])
+        self.controller = Controller(grasps, weights, sample['frame']['arrays']['T_base_camera'][:3, 0],
                                      ensure_open=ensure_open, stick_speed=self.stick_speed)
         self.pad.gate = InputGate()
         self.handle = None
@@ -461,7 +471,7 @@ class Experiment:
     def grasp_retry_ready(self, sample):
         frame = sample['frame']
         failed = self.grasp_retry_frame
-        return (usable_observation(sample) and time.monotonic() >= self.grasp_retry_due
+        return (self.grasp_sample(sample) is not None and time.monotonic() >= self.grasp_retry_due
                 and (failed is None or (frame['frame_id'] > failed['frame_id']
                      and frame['captured_at'] > max(failed['captured_at'], self.grasp_retry_after))))
 
@@ -497,17 +507,17 @@ class Experiment:
         while True:
             if not self.grasp_retry_ready(self.sample):
                 self.next_grasp_observation()
-            stage = 'cloud'
+            stage, sample = 'cloud', self.grasp_sample(self.sample)
             try:
-                self.begin_detection(self.sample)
+                self.begin_detection(sample)
                 stage = 'selection'
                 detected = self.wait(self.grasp.poll, self.status)
-                grasps = self.future(self.prepare_detected, self.sample, detected,
+                grasps = self.future(self.prepare_detected, sample, detected,
                                      status='Checking FR3 endpoint IK')
             except NoFeasibleGraspError as error:
-                self.schedule_grasp_retry(self.sample, error, stage)
+                self.schedule_grasp_retry(sample, error, stage)
             else:
-                self.install_grasps(self.sample, grasps)
+                self.install_grasps(sample, grasps)
                 return
 
     def vision_config(self):
@@ -737,7 +747,7 @@ class Experiment:
                     and self.sample['frame']['captured_at'] > self.replan_requested_at
                     and self.sample['frame']['frame_id'] > self.replan_frame_id
                     and self.grasp_retry_ready(self.sample) and not self.vision.busy):
-                detection_sample = self.sample
+                detection_sample = self.grasp_sample(self.sample)
                 # Full-resolution cloud building, hashing and IPC copies must
                 # not interrupt the 50 Hz holding target stream during B refresh.
                 detection_future = self.pool.submit(self.begin_detection, detection_sample)
