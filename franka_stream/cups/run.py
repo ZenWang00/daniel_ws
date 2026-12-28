@@ -315,7 +315,7 @@ class Experiment:
             diagnostics['validator_urdf_sha256'] = validator.urdf_sha256
         grasps = select_grasps(rows, sample['frame']['arrays'], sample['masks'], sample.get('ids', self.ids),
                               sample['points'], validator, object_names=sample.get('names', self.names),
-                              diagnostics=diagnostics, require_all=self.every_object_needs_a_grasp)
+                              diagnostics=diagnostics)
         return grasps
 
     def prepare_detected(self, sample, detected, ids=None, names=None, check_only=False):
@@ -380,7 +380,7 @@ class Experiment:
         arrays = dict(sample['frame']['arrays'], cloud=cloud, generation_masks=generation,
                       masks=sample['masks'], points=sample['points'])
         self.grasp.submit('detect', payload, arrays)
-        self.status = 'Generating fixed grasps for this attempt'
+        self.status = 'Generating fixed grasps for ' + ', '.join(names)
         self.log('detection_started', frame_id=sample['frame']['frame_id'], context=context,
                  diagnostic_directory=f'grasp-diagnostics/{diagnostic_id}')
         return context
@@ -452,6 +452,14 @@ class Experiment:
                       hold_pose=self.replan_hold_pose, robot_gripper_command_sent=False)
         return True
 
+    def finish_generation(self, sample, grasps, error=None, stage='selection'):
+        """Use the outcome of one grasp generation; return whether grasps were installed."""
+        if error is not None:
+            self.schedule_grasp_retry(sample, error, stage)
+            return False
+        self.install_grasps(sample, grasps)
+        return True
+
     def schedule_grasp_retry(self, sample, error, stage):
         """Only a missing feasible set is recoverable; infrastructure errors propagate."""
         self.grasp_retry_count += 1
@@ -515,9 +523,10 @@ class Experiment:
                 grasps = self.future(self.prepare_detected, sample, detected,
                                      status='Checking FR3 endpoint IK')
             except NoFeasibleGraspError as error:
-                self.schedule_grasp_retry(sample, error, stage)
+                installed = self.finish_generation(sample, None, error, stage)
             else:
-                self.install_grasps(sample, grasps)
+                installed = self.finish_generation(sample, grasps)
+            if installed:
                 return
 
     def vision_config(self):
@@ -728,7 +737,7 @@ class Experiment:
                 try:
                     detection_future.result()
                 except NoFeasibleGraspError as error:
-                    self.schedule_grasp_retry(detection_sample, error, 'cloud')
+                    self.finish_generation(detection_sample, None, error, 'cloud')
                     detection_sample = None
                 detection_future = None
             detected = self.grasp.poll() if detection_future is None else None
@@ -739,9 +748,9 @@ class Experiment:
                 try:
                     grasps = selection_future.result()
                 except NoFeasibleGraspError as error:
-                    self.schedule_grasp_retry(detection_sample, error, 'selection')
+                    self.finish_generation(detection_sample, None, error)
                 else:
-                    self.install_grasps(detection_sample, grasps)
+                    self.finish_generation(detection_sample, grasps)
                 detection_sample = selection_future = None
             if (self.replan_requested_at is not None and detection_sample is None
                     and self.sample['frame']['captured_at'] > self.replan_requested_at

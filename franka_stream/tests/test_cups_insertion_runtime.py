@@ -9,6 +9,7 @@ import pytest
 from scipy.spatial.transform import Rotation
 
 from cups.control import Controller
+from cups.grasp_selection import NoFeasibleGraspError
 from cups.insertion_runtime import InsertionExperiment
 from cups.run import Experiment
 
@@ -647,11 +648,62 @@ def test_a_tube_without_a_grasp_cannot_be_chosen_until_b_finds_one(experiment):
     np.testing.assert_allclose(exp.controller.weights, [.5, .5])
 
 
+def plan_with(exp, outcomes, seconds_per_generation=1.):
+    """Run the real planning loop; ``outcomes`` says for each tube whether each generation finds a grasp."""
+    order, clock = [], [200.]
+    outcomes = {name: iter(results) for name, results in outcomes.items()}
+
+    def generate(sample, detected):
+        name, = sample['names']
+        assert len(sample['points']) == len(sample['masks']) == 1
+        order.append(name)
+        clock[0] += seconds_per_generation
+        if not next(outcomes[name]):
+            raise NoFeasibleGraspError('No feasible grasp for '+name)
+        return [deepcopy(GRASPS[exp.names.index(name)])]
+
+    def next_view():
+        clock[0] += 1.
+        tracked(exp, two_tube_sample(exp.sample['frame']['frame_id']+1, clock[0]))
+        exp.grasp_retry_due = 0.
+
+    exp.controller, exp.grasp = None, Mock()
+    with patch('cups.insertion_runtime.time.monotonic', side_effect=lambda: clock[0]), \
+         patch.object(exp, 'begin_detection'), patch.object(exp, 'wait'), \
+         patch.object(exp, 'next_grasp_observation', side_effect=next_view), \
+         patch.object(exp, 'future', side_effect=lambda function, *args, status: generate(*args)):
+        Experiment.plan_initial_grasps(exp)
+    return order
+
+
+def test_every_tube_gets_its_own_generations_until_each_has_a_grasp(experiment):
+    exp = experiment
+    with_two_tubes(exp)
+    order = plan_with(exp, dict(tube_01=[False, True], tube_02=[False, False, False, True]))
+    assert order == ['tube_01', 'tube_02', 'tube_01', 'tube_02', 'tube_02', 'tube_02']
+    assert [grasp['object_name'] for grasp in exp.grasps] == ['tube_01', 'tube_02']
+    np.testing.assert_allclose(exp.controller.weights, [.5, .5])
+
+
+def test_a_tube_that_never_gets_a_grasp_does_not_block_the_other_forever(experiment):
+    exp = experiment
+    with_two_tubes(exp)
+    order = plan_with(exp, dict(tube_01=[True], tube_02=[False]*100))
+    assert [grasp['object_name'] for grasp in exp.grasps] == ['tube_01']
+    assert 10 < order.count('tube_02') < 20  # About 30 s at 2 s per try.
+    last = json.loads((exp.directory/'events.jsonl').read_text().splitlines()[-1])
+    assert last['event'] == 'tubes_without_grasp' and last['tubes'] == ['tube_02']
+
+
 def test_a_tube_out_of_sight_does_not_block_grasps_for_the_other(experiment):
     exp = experiment
     with_two_tubes(exp)
     sample = deepcopy(exp.sample)
+    assert exp.grasp_sample(sample)['names'] == ['tube_01']
     sample['points'][0] = np.nan
+    assert exp.grasp_sample(sample)['names'] == ['tube_02']
+    # Only the found tube is in sight: it is generated again, so the time limit is still reached.
+    exp.found = {'tube_02': GRASPS[1]}
     assert exp.grasp_sample(sample)['names'] == ['tube_02']
     sample['points'][1] = np.nan
     assert exp.grasp_sample(sample) is None
@@ -677,4 +729,3 @@ def test_graspnet_and_its_checks_see_only_the_offered_tubes(experiment):
          patch('cups.grasp_selection.select_grasps', return_value=['grasp']) as select:
         assert exp.prepare(sample, np.zeros((1, 17))) == ['grasp']
     assert select.call_args.args[3] == [10] and select.call_args.kwargs['object_names'] == ['tube_02']
-    assert select.call_args.kwargs['require_all'] is False

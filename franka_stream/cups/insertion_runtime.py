@@ -16,6 +16,9 @@ from .silhouette import OpeningTrack
 # Before planning grasps, wait this long for a clear view of the tubes and every cup.
 SHAPE_WAIT_S = 20.
 TUBE_VIEWS = 5
+# One generation often finds no usable grasp. After the first tube has one, keep
+# trying the others for this long before offering only the tubes that have one.
+OTHER_GRASPS_WAIT_S = 30.
 # While the arm approaches it may hide a tube end; then the tube looks shorter.
 TUBE_LENGTH_TOLERANCE_M = .01
 PAIRED_POSE_AGE_S = .05
@@ -49,6 +52,9 @@ class InsertionExperiment(Experiment):
         self.tube_views = {}
         self.not_offered = {}
         self.held = None
+        self.found = {}
+        self.found_at = None
+        self.turn = 0
         self.shapes = None
         self.last_target_frame = None
         self.handoff_count = 0
@@ -104,16 +110,39 @@ class InsertionExperiment(Experiment):
         return dict(frame=frame, points=self.full_sample['points'][indexes],
                     masks=self.full_sample['masks'][indexes])
 
+    def _without_grasp(self):
+        return [name for name in self.names if name not in self.found and name not in self.not_offered]
+
     def grasp_sample(self, sample):
-        """A tube that is out of sight now does not keep the others from being grasped."""
-        def only(indexes):
-            return dict(sample, points=sample['points'][indexes], masks=sample['masks'][indexes])
-        usable = [index for index, name in enumerate(self.names)
-                  if name not in self.not_offered and usable_observation(only([index]))]
-        if not usable:
-            return None
-        return dict(only(usable), ids=[self.ids[index] for index in usable],
-                    names=[self.names[index] for index in usable])
+        """The next tube in turn, alone: GraspNet spreads its samples over all targets it is given."""
+        waiting = self._without_grasp()
+        start = self.turn % max(1, len(waiting))
+        # A found tube comes last, so that a tube out of sight cannot stop the time limit.
+        for name in [*waiting[start:], *waiting[:start], *self.found]:
+            index = self.names.index(name)
+            one = dict(sample, points=sample['points'][[index]], masks=sample['masks'][[index]],
+                       ids=[self.ids[index]], names=[name])
+            if usable_observation(one):
+                return one
+        return None
+
+    def finish_generation(self, sample, grasps, error=None, stage='selection'):
+        """Keep the grasp of this tube and go on with the others until all have one or time is up."""
+        if error is None:
+            self.found[sample['names'][0]] = grasps[0]
+            self.found_at = self.found_at or time.monotonic()
+        else:
+            self.turn += 1
+        waiting = self._without_grasp()
+        if self.found and (not waiting or time.monotonic()-self.found_at > OTHER_GRASPS_WAIT_S):
+            self.install_grasps(sample, [self.found[name] for name in self.names if name in self.found])
+            return True
+        if error is not None:
+            self.schedule_grasp_retry(sample, error, stage)
+        else:
+            self.announce(f"Grasp found for {sample['names'][0]}; still looking for " + ', '.join(waiting),
+                          event='tube_grasp_found', tube=sample['names'][0], waiting=waiting)
+        return False
 
     def install_grasps(self, sample, grasps):
         super().install_grasps(sample, grasps)
@@ -209,6 +238,7 @@ class InsertionExperiment(Experiment):
             self.controller.core.cancel_capture()
         accepted = super().request_replan(snapshot, feedback)
         if accepted:
+            self.found, self.found_at, self.turn = {}, None, 0
             if self.insertion is not None and previous_stage == 'carry':
                 self._remember_held_tube(snapshot)
             self.stage = 'grasp'

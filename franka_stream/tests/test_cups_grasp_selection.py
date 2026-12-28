@@ -210,31 +210,6 @@ class SelectionTests(unittest.TestCase):
         self.assertTrue(any(not check['accepted'] for check in diagnostic['separation_checks']))
         self.assertEqual(diagnostic['selected_indices'], [0, 2])
 
-    def test_objects_without_a_grasp_can_be_left_out_unless_none_has_one(self):
-        arrays = observation()
-        masks = np.zeros((3, 21, 61), bool)
-        masks[0, :, :10], masks[1, :, 10:31], masks[2, :, 31:] = True, True, True
-        points = [[-.12, 0, .5], [0, 0, .5], [.05, 0, .5]]
-        def only_right(center, *args):
-            if center[0] < .04:
-                raise InvalidGraspError('out of reach')
-            return validator(center, *args)
-        options = dict(object_names=['tube_01', 'tube_02', 'tube_03'], require_all=False)
-        rows = np.array([row(0), row(.05)])
-        found = select_grasps(rows, arrays, masks, [4, 5, 6], points, validator, **options)
-        self.assertEqual([(g['object_name'], g['keypoint_index'], g['selected_index']) for g in found],
-                         [('tube_02', 5, 0), ('tube_03', 6, 1)])
-        np.testing.assert_allclose(found[0]['keypoint_world'], points[1])
-        found = select_grasps(rows, arrays, masks, [4, 5, 6], points, only_right, **options)
-        self.assertEqual([g['object_name'] for g in found], ['tube_03'])
-        # Too close together for the stick to tell them apart: keep the first.
-        found = select_grasps(np.array([row(0), row(.005)]), arrays, masks, [4, 5, 6], points, validator, **options)
-        self.assertEqual([g['object_name'] for g in found], ['tube_02'])
-        with self.assertRaisesRegex(NoFeasibleGraspError, 'No feasible grasp for tube_01, tube_02, tube_03'):
-            select_grasps(rows[:1], arrays, masks, [4, 5, 6], points, only_right, **options)
-        with self.assertRaisesRegex(NoFeasibleGraspError, 'surface of tube_01, tube_02, tube_03'):
-            select_grasps(np.array([row(0, z=.4)]), arrays, masks, [4, 5, 6], points, validator, **options)
-
     def test_cloud_keeps_context_not_only_mask_points(self):
         arrays = observation()
         masks = np.zeros((1, 21, 61), bool)

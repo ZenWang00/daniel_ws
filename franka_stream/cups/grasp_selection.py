@@ -179,11 +179,8 @@ def generation_masks(cloud, arrays, masks):
 
 
 def select_grasps(rows, arrays, masks, ids, points, validator, object_names=None,
-                  min_pregrasp_xy_m=.02, diagnostics=None, require_all=True):
+                  min_pregrasp_xy_m=.02, diagnostics=None):
     """Select one feasible grasp per cup, retaining original IDs and source geometry.
-
-    With ``require_all`` false, cups without a feasible grasp are left out as long
-    as one cup has a grasp.
 
     validator(center_base, rotation_base, width_m, depth_m) returns a mapping with
     pregrasp_pose_world and close_pose_world (xyz + xyzw, each length 7), and may
@@ -196,7 +193,7 @@ def select_grasps(rows, arrays, masks, ids, points, validator, object_names=None
                            backtracking_started=False, selected_indices=[])
     try:
         result = _select_grasps(rows, arrays, masks, ids, points, validator, object_names,
-                                min_pregrasp_xy_m, diagnostics, require_all)
+                                min_pregrasp_xy_m, diagnostics)
     except Exception as error:
         if diagnostics is not None:
             diagnostics.update(status="error", error=dict(type=type(error).__name__, message=str(error)))
@@ -207,7 +204,7 @@ def select_grasps(rows, arrays, masks, ids, points, validator, object_names=None
 
 
 def _select_grasps(rows, arrays, masks, ids, points, validator, object_names,
-                   min_pregrasp_xy_m, diagnostics, require_all):
+                   min_pregrasp_xy_m, diagnostics):
     original_masks = masks
     depth, k, transform, masks = _inputs(arrays, masks)
     rows = np.asarray(rows, dtype=float)
@@ -244,12 +241,10 @@ def _select_grasps(rows, arrays, masks, ids, points, validator, object_names,
     ordered = []
     for mask, point, name in zip(masks, points, names):
         indices = np.flatnonzero(on_visible_cup(rows[:, 13:16], k, depth, mask))
-        if not len(indices) and require_all:
+        if not len(indices):
             raise NoFeasibleGraspError(f"No candidate seed lies on measured visible surface of {name}")
         distances = np.linalg.norm(centers[indices] - point, axis=1)
         ordered.append(indices[np.argsort(distances, kind="stable")])
-    if not any(map(len, ordered)):
-        raise NoFeasibleGraspError("No candidate seed lies on measured visible surface of " + ", ".join(names))
     validated, rejected = {}, {}
 
     def options(slot):
@@ -302,37 +297,25 @@ def _select_grasps(rows, arrays, masks, ids, points, validator, object_names,
                                                         distance_xy_m=float(distance), accepted=bool(accepted)))
         return accepted
 
-    selected = {slot: next(options(slot), None) for slot in range(count)}
-    missing = [names[slot] for slot, grasp in selected.items() if grasp is None]
-    if missing and (require_all or len(missing) == count):
+    selected = [next(options(slot), None) for slot in range(count)]
+    if any(grasp is None for grasp in selected):
+        missing = [name for name, grasp in zip(names, selected) if grasp is None]
         raise NoFeasibleGraspError("No feasible grasp for " + ", ".join(missing) + f"; rejected rows: {rejected}")
-    selected = {slot: grasp for slot, grasp in selected.items() if grasp is not None}
-    if any(not separated(a, b) for a, b in combinations(selected.values(), 2)):
+    if any(not separated(a, b) for a, b in combinations(selected, 2)):
         if diagnostics is not None:
             diagnostics["backtracking_started"] = True
-        slots = list(selected)
-
-        def fitting(slot, chosen):
-            return (grasp for grasp in options(slot) if all(separated(grasp, other) for other in chosen.values()))
-
-        def search(chosen):
-            if len(chosen) == len(slots):
-                return chosen
-            slot = slots[len(chosen)]
-            for grasp in fitting(slot, chosen):
-                result = search({**chosen, slot: grasp})
-                if result is not None:
-                    return result
+        def search(partial):
+            if len(partial) == count:
+                return partial
+            for grasp in options(len(partial)):
+                if all(separated(grasp, other) for other in partial):
+                    result = search([*partial, grasp])
+                    if result is not None:
+                        return result
             return None
-        selected = search({})
+        selected = search([])
         if selected is None:
-            if require_all:
-                raise NoFeasibleGraspError("No mutually separated pregrasp XY regions for all cups")
-            selected = {}
-            for slot in slots:
-                grasp = next(fitting(slot, selected), None)
-                if grasp is not None:
-                    selected[slot] = grasp
-    return [dict(grasp, object_name=names[slot], keypoint_index=ids[slot], keypoint_world=points[slot].tolist(),
-                 distance_m=float(np.linalg.norm(np.asarray(grasp["center_world"]) - points[slot])))
-            for slot, grasp in selected.items()]
+            raise NoFeasibleGraspError("No mutually separated pregrasp XY regions for all cups")
+    return [dict(grasp, object_name=name, keypoint_index=key, keypoint_world=point.tolist(),
+                 distance_m=float(np.linalg.norm(np.asarray(grasp["center_world"]) - point)))
+            for grasp, name, key, point in zip(selected, names, ids, points)]
