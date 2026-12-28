@@ -516,6 +516,7 @@ def test_handoff_starts_automatic_lift_and_b_stops_it_without_gripper_command(ex
 SECOND = dict(TUBE, tip=[.4, -.25, .15], top=[.4, -.25, .35], tip_radius_m=.009)
 GRASPS = [dict(keypoint_index=key, object_name=name, pregrasp_pose_world=[.33, y, .25, 0., 0., 0., 1.],
                close_pose_world=[.4, y, .25, 0., 0., 0., 1.], width_m=.03, depth_m=.02, center_world=[.4, y, .25],
+               keypoint_world=[.4, y, .25],
                rotation_world=np.eye(3).tolist(),
                validation=dict(F_T_EE=np.eye(4).tolist(), F_T_TCP=np.eye(4).tolist()))
           for key, name, y in ((2, 'tube_01', 0.), (10, 'tube_02', -.25))]
@@ -548,7 +549,7 @@ def refresh(exp, grasps, now=100.):
     with patch('cups.insertion_runtime.time.monotonic', return_value=now):
         assert exp.request_replan(snapshot(now), dict(status='succeeded', error=''))
     tracked(exp, two_tube_sample(exp.sample['frame']['frame_id']+1, now+.1))
-    exp.install_grasps(exp.grasp_sample(exp.sample), deepcopy(grasps))
+    exp.install_grasps(exp.sample, deepcopy(grasps))
     exp.pad.gate = Mock()
 
 
@@ -557,7 +558,6 @@ def test_the_stick_chooses_the_tube_and_insertion_continues_with_that_one(experi
     with_two_tubes(exp)
     with patch.object(Experiment, 'plan_initial_grasps'):
         exp.plan_initial_grasps()
-    assert exp.not_offered == {}
     refresh(exp, GRASPS)
     now, pose, feedback = 100.2, np.array([.36, -.10, .3, 0., 0., 0., 1.]), None
 
@@ -605,66 +605,42 @@ def test_the_stick_chooses_the_tube_and_insertion_continues_with_that_one(experi
     np.testing.assert_allclose(exp.tubes['tube_01']['tip'], TUBE['tip'])
 
 
-@pytest.mark.parametrize('second, reason', [(HIDDEN, 'not visible'), (dict(SECOND, tip_radius_m=.03), 'no room')])
-def test_an_unusable_tube_is_left_out_and_the_others_stay(experiment, second, reason):
+@pytest.mark.parametrize('second, text', [(HIDDEN, 'tube_02: not visible'),
+                                          (dict(SECOND, tip_radius_m=.03), 'tube_02 into cup_01: .* no room')])
+def test_a_tube_that_cannot_be_inserted_stops_before_any_grasp_is_planned(experiment, second, text):
     exp = experiment
     with_two_tubes(exp, second)
     with patch('cups.insertion_runtime.SHAPE_WAIT_S', -1.), \
-         patch.object(Experiment, 'plan_initial_grasps') as original:
-        exp.plan_initial_grasps()
-    original.assert_called_once_with()
-    assert list(exp.not_offered) == ['tube_02'] and reason in exp.not_offered['tube_02']
-    sample = exp.grasp_sample(exp.sample)
-    assert sample['ids'] == [2] and sample['names'] == ['tube_01'] and len(sample['points']) == 1
-    record = json.loads((exp.directory/'initial-insertion-geometry.json').read_text())
-    assert reason in record['not_offered']['tube_02']
-
-
-def test_no_usable_tube_stops_before_any_grasp_is_planned(experiment):
-    exp = experiment
-    with_two_tubes(exp, dict(SECOND, tip_radius_m=.03))
-    exp.tubes['tube_01']['tip_radius_m'] = .03
-    with patch.object(Experiment, 'plan_initial_grasps') as original, \
-         pytest.raises(ValueError, match='No tube can be inserted; tube_01: .*tube_02: '):
+         patch.object(Experiment, 'plan_initial_grasps') as original, \
+         pytest.raises((RuntimeError, ValueError), match=text):
         exp.plan_initial_grasps()
     original.assert_not_called()
 
 
-def test_a_tube_without_a_grasp_cannot_be_chosen_until_b_finds_one(experiment):
-    exp = experiment
-    with_two_tubes(exp)
-    refresh(exp, GRASPS[1:])
-    assert '"tubes": ["tube_01"]' in (exp.directory/'events.jsonl').read_text()
-    state = exp.display_state()
-    assert state['ids'] == [10] and len(state['points']) == len(state['grasps']) == 1
-    with patch('cups.insertion_runtime.time.monotonic', return_value=100.3):
-        exp.result = exp.compute_target(input_state(), snapshot(100.3), None, .02)
-    np.testing.assert_allclose(exp.display_state()['confidence'], [1.])
-    exp.controller.phase = 'closing'
-    close_gripper(exp, now=100.4)
-    assert exp.held == 'tube_02'
-    refresh(exp, GRASPS, now=101.)
-    assert exp.display_state()['ids'] == [2, 10]
-    np.testing.assert_allclose(exp.controller.weights, [.5, .5])
+def plan_with(exp, outcomes, moved=None):
+    """Run the real planning loop; ``outcomes`` says for each tube whether each generation finds a grasp.
 
-
-def plan_with(exp, outcomes, seconds_per_generation=1.):
-    """Run the real planning loop; ``outcomes`` says for each tube whether each generation finds a grasp."""
-    order, clock = [], [200.]
+    After ``moved`` views the first tube stands 5 cm further away.
+    """
+    order, views, clock = [], [], [200.]
     outcomes = {name: iter(results) for name, results in outcomes.items()}
 
     def generate(sample, detected):
         name, = sample['names']
         assert len(sample['points']) == len(sample['masks']) == 1
         order.append(name)
-        clock[0] += seconds_per_generation
+        clock[0] += 1.
         if not next(outcomes[name]):
             raise NoFeasibleGraspError('No feasible grasp for '+name)
-        return [deepcopy(GRASPS[exp.names.index(name)])]
+        return [dict(deepcopy(GRASPS[exp.names.index(name)]), keypoint_world=sample['points'][0].tolist())]
 
     def next_view():
         clock[0] += 1.
-        tracked(exp, two_tube_sample(exp.sample['frame']['frame_id']+1, clock[0]))
+        view = two_tube_sample(exp.sample['frame']['frame_id']+1, clock[0])
+        views.append(view)
+        if moved is not None and len(views) >= moved:
+            view['points'][0, 0] += .05
+        tracked(exp, view)
         exp.grasp_retry_due = 0.
 
     exp.controller, exp.grasp = None, Mock()
@@ -685,34 +661,37 @@ def test_every_tube_gets_its_own_generations_until_each_has_a_grasp(experiment):
     np.testing.assert_allclose(exp.controller.weights, [.5, .5])
 
 
-def test_a_tube_that_never_gets_a_grasp_does_not_block_the_other_forever(experiment):
+def test_steering_waits_for_the_last_tube_however_long_it_takes(experiment):
     exp = experiment
     with_two_tubes(exp)
-    order = plan_with(exp, dict(tube_01=[True], tube_02=[False]*100))
-    assert [grasp['object_name'] for grasp in exp.grasps] == ['tube_01']
-    assert 10 < order.count('tube_02') < 20  # About 30 s at 2 s per try.
-    last = json.loads((exp.directory/'events.jsonl').read_text().splitlines()[-1])
-    assert last['event'] == 'tubes_without_grasp' and last['tubes'] == ['tube_02']
+    order = plan_with(exp, dict(tube_01=[True], tube_02=[False]*60+[True]))
+    assert order == ['tube_01']+['tube_02']*61
+    assert len(exp.grasps) == 2 and exp.attempt == 1
 
 
-def test_a_tube_out_of_sight_does_not_block_grasps_for_the_other(experiment):
+def test_a_tube_moved_while_the_others_are_tried_gets_a_new_grasp(experiment):
+    exp = experiment
+    with_two_tubes(exp)
+    order = plan_with(exp, dict(tube_01=[True, True], tube_02=[False, False, True]), moved=2)
+    assert order == ['tube_01', 'tube_02', 'tube_02', 'tube_02', 'tube_01']
+    np.testing.assert_allclose(exp.grasps[0]['keypoint_world'], [.45, 0., .25])
+
+
+def test_a_tube_out_of_sight_leaves_the_turn_to_the_other(experiment):
     exp = experiment
     with_two_tubes(exp)
     sample = deepcopy(exp.sample)
     assert exp.grasp_sample(sample)['names'] == ['tube_01']
     sample['points'][0] = np.nan
     assert exp.grasp_sample(sample)['names'] == ['tube_02']
-    # Only the found tube is in sight: it is generated again, so the time limit is still reached.
     exp.found = {'tube_02': GRASPS[1]}
-    assert exp.grasp_sample(sample)['names'] == ['tube_02']
-    sample['points'][1] = np.nan
-    assert exp.grasp_sample(sample) is None
+    assert exp.grasp_sample(sample) is None  # Wait for a view of the first one.
 
 
-def test_graspnet_and_its_checks_see_only_the_offered_tubes(experiment):
+def test_graspnet_and_its_checks_see_one_tube_at_a_time(experiment):
     exp = experiment
     with_two_tubes(exp)
-    exp.not_offered = {'tube_01': 'no room'}
+    exp.turn = 1
     exp.args.check = False
     exp.grasp, exp.camera = Mock(), Mock(manifest=dict(calibration_sha256='test'))
     depth = np.full((40, 40), .5, dtype=np.float32)

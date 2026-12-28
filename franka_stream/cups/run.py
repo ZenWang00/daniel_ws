@@ -70,7 +70,6 @@ def usable_observation(sample):
 
 class Experiment:
     cups_fixed_per_attempt = True
-    every_object_needs_a_grasp = True
 
     def __init__(self, args):
         self.task = TASK
@@ -393,16 +392,12 @@ class Experiment:
             if (requested_at is None or sample['frame']['captured_at'] <= requested_at
                     or sample['frame']['frame_id'] <= self.replan_frame_id):
                 raise RuntimeError('Manual replan requires a frame captured after B was pressed')
-            kept = [g.get('keypoint_index') for g in grasps]
-            if (kept != [key for key in self.ids if key in kept]
-                    or (self.every_object_needs_a_grasp and len(kept) != len(self.ids))):
+            if [g.get('keypoint_index') for g in grasps] != self.ids:
                 raise ValueError('Manual replan changed the original keypoint identities')
         # Only the original pre-motion opening may still be pending. Replanning
         # after closure never arms an automatic release on the next stick/A.
         ensure_open = self.args.live and (first or self.controller._needs_open)
-        weights = (self.weights if len(grasps) == len(self.ids) else
-                   [self.weights[self.ids.index(grasp['keypoint_index'])] for grasp in grasps])
-        self.controller = Controller(grasps, weights, sample['frame']['arrays']['T_base_camera'][:3, 0],
+        self.controller = Controller(grasps, self.weights, sample['frame']['arrays']['T_base_camera'][:3, 0],
                                      ensure_open=ensure_open, stick_speed=self.stick_speed)
         self.pad.gate = InputGate()
         self.handle = None
