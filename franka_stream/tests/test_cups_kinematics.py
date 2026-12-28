@@ -125,3 +125,28 @@ def test_half_turn_does_not_rescue_an_unreachable_or_outside_grasp(real_model):
     with pytest.raises(InvalidGraspError,match="workspace"): v([3.,0,.3],np.eye(3),.03,.02)
     with pytest.raises(InvalidGraspError,match="IK"): v([.9,.9,1.8],np.eye(3),.03,.02)
     with pytest.raises(InvalidGraspError,match="width"): v([.4,0,.3],np.eye(3),.09,.02)
+
+
+@pytest.mark.parametrize("can_pour", [(True, False), (False, True), (True, True), (False, False)])
+def test_a_rating_replaces_joint_seven_travel_and_can_reject_a_half_turn(can_pour):
+    from cups.grasp_selection import InvalidGraspError
+    v = Validator.__new__(Validator)  # Only the choice between the two half turns is tested here.
+    v.grasp_poses = lambda center, rotation, depth: (rotation, rotation)
+    # The half turn has more joint 7 travel left, but a worse rating.
+    v.validate = lambda width, pre, close: dict(
+        closure=dict(q=[0.]*6+[close[0, 1]]))
+    v._joint7_margin = lambda report: .5 if report["closure"]["q"][6] == 1. else 2.
+    def rate(pose, joints):
+        turned = int(joints[6] != 1.)
+        if not can_pour[turned]:
+            raise InvalidGrasp("cannot pour")
+        return .2 if turned else .4
+    v.rate = rate
+    rotation = np.array([[0., 1., 0.], [0., 0., 1.], [1., 0., 0.]])
+    if not any(can_pour):
+        with pytest.raises(InvalidGraspError, match="cannot pour"):
+            v(np.zeros(3), rotation, .03, .02)
+        return
+    result = v(np.zeros(3), rotation, .03, .02)
+    assert result["half_turn"] is (not can_pour[0])
+    assert result["validation"]["rating"] == (.4 if can_pour[0] else .2)

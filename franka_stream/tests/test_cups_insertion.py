@@ -76,7 +76,7 @@ def test_scales_follow_table_2_and_equation_7(inner, tube):
 @pytest.mark.parametrize('inner, tube, floor', [(.015, .008, FLOOR), (.034, .008, RIM)])
 def test_a_cup_that_cannot_take_the_tube_is_named_before_grasping(inner, tube, floor):
     with pytest.raises(ValueError, match='cup_01'):
-        check_openings(dict(cup_01=opening((.5, 0.), inner=inner, floor=floor)), tube)
+        check_openings(dict(cup_01=opening((.5, 0.), inner=inner, floor=floor)), dict(tip_radius_m=tube))
 
 
 def test_tip_command_is_the_written_equation_after_the_blend():

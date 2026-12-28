@@ -8,9 +8,11 @@ from scipy.spatial.transform import Rotation
 from .run import Experiment, frame_payload, observation, usable_observation
 from .input import InputGate
 from .ipc import atomic_json
-from .insertion import InsertionControl, build_scene, check_openings, seat_in_pads
+from .insertion import (POINTS, InsertionControl, build_scene, check_openings, object_points, seat_in_pads,
+                        transit_margin)
 from .insertion_semantic import TASK, select_insertion_roles
 from .kinematics import matrix
+from .pour_reach import pour_margin
 from .silhouette import OpeningTrack
 
 # Before planning grasps, wait this long for a clear view of the tubes and every cup.
@@ -22,6 +24,8 @@ GRASP_STALE_M = .02
 TUBE_LENGTH_TOLERANCE_M = .01
 PAIRED_POSE_AGE_S = .05
 OPEN_WIDTH_M = .08
+# A vessel must be held by its handle: grasps further from the chosen point are not used.
+HANDLE_REACH_M = .04
 
 
 class InsertionExperiment(Experiment):
@@ -63,6 +67,26 @@ class InsertionExperiment(Experiment):
         if not np.isfinite(self.insertion_speed) or not 0 < self.insertion_speed <= .14:
             raise ValueError('Insertion cursor speed must be in (0, .14] m/s')
 
+    @property
+    def acting(self):
+        """Whether the plan goes on after the grasp, with an insertion or by pouring."""
+        return len(self.plan_stages) > 1
+
+    def grasp_rules(self, sample, snapshot):
+        if 'pour' not in self.plan_stages:
+            return super().grasp_rules(sample, snapshot)
+        vessel, = (dict(self.tubes[name]) for name in sample.get('names', self.names))
+        mouths = np.array([track.value['center'] for track in self.cup_tracks.values()])
+        height = mouths[:, 2].max()+transit_margin(vessel, True)
+
+        def rate(hand_pose, joints):
+            # The half turn of the hand decides whether joint 7 survives the tilt.
+            # Franka's Cartesian interface keeps joint 3 where the arm has it now.
+            joints = np.r_[joints[:2], snapshot['q'][2], joints[3:]]
+            return pour_margin(joints, hand_pose, snapshot['F_T_EE'], vessel['tip'], vessel['ahead'], height, mouths,
+                               self.bounds_min, self.bounds_max)
+        return rate, dict(max_distance_m=HANDLE_REACH_M)
+
     def vision_config(self):
         # Same sampler; more candidates for functional object landmarks.
         return dict(super().vision_config(), num_candidates_per_mask=24,
@@ -74,7 +98,7 @@ class InsertionExperiment(Experiment):
                                  self.directory, api_config, self.task,
                                  status='VLM planning task stages, tube roles and cup preferences')
         self.plan_stages = list(self.roles['stages'])
-        if self.plan_stages not in (['pick'], ['pick', 'insert']):
+        if self.plan_stages not in (['pick'], ['pick', 'insert'], ['pick', 'pour']):
             raise ValueError('Unsupported compiled VLM stage sequence')
         atomic_json(self.directory/'compiled-plan.json', dict(task=self.task, stages=self.plan_stages,
                     plan=self.roles['plan'], tubes=self.roles['tubes'], cups=self.roles['cups'],
@@ -89,7 +113,7 @@ class InsertionExperiment(Experiment):
         return self.roles['ids'], self.roles['mask_ids']
 
     def measured_shapes(self):
-        if 'insert' not in self.plan_stages:
+        if not self.acting:
             return None
 
         def axis_ids(tube):
@@ -97,12 +121,17 @@ class InsertionExperiment(Experiment):
                      (tube['axis_toward_tip_keypoint_id'], tube['axis_from_keypoint_id'])]
             return [list(pair) for pair in pairs if None not in pair]
 
-        return dict(tubes=[dict(mask_id=tube['mask_id'], axis_ids=axis_ids(tube)) for tube in self.roles['tubes']],
+        def keypoints(tube):
+            if 'back_keypoint_id' in tube:
+                return dict(vessel_ids=[tube['tip_keypoint_id'], tube['back_keypoint_id'], tube['grasp_keypoint_id']])
+            return dict(axis_ids=axis_ids(tube))
+
+        return dict(tubes=[dict(mask_id=tube['mask_id'], **keypoints(tube)) for tube in self.roles['tubes']],
                     cup_mask_ids=[cup['mask_id'] for cup in self.roles['cups']])
 
     def bind_observation(self, frame, response):
         self.full_sample = observation(frame, response, self.tracking_ids)
-        if 'insert' in self.plan_stages:
+        if self.acting:
             self._remember_shapes(frame, response['payload']['shapes'])
         indexes = [self.tracking_ids.index(key) for key in self.ids]
         # Only the tubes go to GraspNet. Their context cloud still includes neighbours.
@@ -168,7 +197,7 @@ class InsertionExperiment(Experiment):
                         key: np.median([view[key] for view in views], axis=0).tolist() for key in seen})
             elif (frame['captured_at'] > tube['captured_at']
                     and abs(seen['length_m']-tube['length_m']) <= TUBE_LENGTH_TOLERANCE_M):
-                tube.update(reference, tip=seen['tip'], top=seen['top'])
+                tube.update(reference, **{key: seen[key] for key in (*POINTS, 'grip') if key in seen})
                 tube.pop('ends_in_ee_m', None)
 
     def _missing_shapes(self):
@@ -179,7 +208,7 @@ class InsertionExperiment(Experiment):
             for cup in self.roles['cups'] if self.cup_tracks[cup['object_name']].value is None]
 
     def plan_initial_grasps(self):
-        if 'insert' in self.plan_stages:
+        if self.acting:
             deadline = time.monotonic()+SHAPE_WAIT_S
             while missing := self._missing_shapes():
                 if time.monotonic() > deadline:
@@ -193,7 +222,7 @@ class InsertionExperiment(Experiment):
             openings = {name: track.value for name, track in self.cup_tracks.items()}
             for name, tube in self.tubes.items():
                 try:
-                    check_openings(openings, tube['tip_radius_m'])
+                    check_openings(openings, tube)
                 except ValueError as error:
                     raise ValueError(f'{name} into {error}') from error
             atomic_json(self.directory/'initial-insertion-geometry.json', dict(
@@ -250,14 +279,14 @@ class InsertionExperiment(Experiment):
         # whole again, it is where the hand holds it, not at the pickup site.
         ends = self.insertion.held_endpoints(snapshot['pose'])
         self.tubes[self.held].update(
-            tip=ends[0].tolist(), top=ends[1].tolist(), captured_at=self.replan_requested_at,
+            zip(POINTS, ends.tolist()), captured_at=self.replan_requested_at,
             source='held_fk_at_replan', ends_in_ee_m=self.insertion.local_ends.tolist())
 
     def _open_gripper(self, snapshot):
         """The operator's A in the insert stage lets go of the tube; nothing opens by itself."""
         self.release = 'opening'
         ends = self.insertion.held_endpoints(snapshot['pose'])
-        self.tubes[self.held].update(tip=ends[0].tolist(), top=ends[1].tolist(), captured_at=time.monotonic(),
+        self.tubes[self.held].update(zip(POINTS, ends.tolist()), captured_at=time.monotonic(),
                                      source='released_by_operator')
         self.tubes[self.held].pop('ends_in_ee_m', None)
         self.announce(f'A: opening the gripper to release {self.held}.', event='release_requested', tube=self.held,
@@ -299,14 +328,16 @@ class InsertionExperiment(Experiment):
         tube, seating = dict(self.tubes[self.held]), None
         if 'ends_in_ee_m' in tube:
             wrist = np.asarray(snapshot['pose'])
-            tube['tip'], tube['top'] = wrist[:3]+Rotation.from_quat(wrist[3:]).apply(tube['ends_in_ee_m'])
+            tube.update(zip(POINTS, wrist[:3]+Rotation.from_quat(wrist[3:]).apply(tube['ends_in_ee_m'])))
         else:
             # The tube is stationary until the hand closes. Closing then turns it
             # flat against the pads, so its direction comes from the measured
             # closed hand, not from the last image before it.
-            before = np.array([tube['tip'], tube['top']])
+            before = object_points(tube)
             axis = (before[1]-before[0])/np.linalg.norm(before[1]-before[0])
-            tube['tip'], tube['top'] = seat_in_pads(before, *before, pads, jaw)
+            # The pads hold a tube on its own axis, but a vessel at its handle.
+            held_at = np.array(tube['grip']) if 'grip' in tube else before[0]
+            tube.update(zip(POINTS, seat_in_pads(before, held_at, held_at+axis, pads, jaw)))
             seating = dict(ends_before_closing_m=before.tolist(), measured=False,
                            turned_by_closing_deg=float(np.degrees(np.arcsin(min(1., abs(axis @ jaw))))),
                            source='flat_parallel_pads_at_measured_closure_pose')
@@ -351,7 +382,7 @@ class InsertionExperiment(Experiment):
                         selected=None, confidence=None, locked=None, capture_state=None, error=None, event=None)
         if self.stage == 'grasp':
             result = super().compute_target(state, snapshot, feedback, period)
-            if result['phase'] == 'grasp_complete' and self.args.live and 'insert' in self.plan_stages:
+            if result['phase'] == 'grasp_complete' and self.args.live and self.acting:
                 self._start_insertion(snapshot, stamp, result['selected'])
                 result.update(phase=self.controller.phase, pose=np.asarray(snapshot['pose']).copy(), gripper=None)
             return result
@@ -373,13 +404,13 @@ class InsertionExperiment(Experiment):
             self.pad.gate = InputGate()
             self.log('carry_ready', pose=result['pose'], tube_views=len(self.insertion.views),
                      tube_ends_in_ee_m=self.insertion.local_ends.tolist(), physical_grasp_validated=False)
-        if state['a_pressed'] and self.release is None and result['phase'] == 'insert':
+        if state['a_pressed'] and self.release is None and result['phase'] in ('insert', 'pour'):
             result['gripper'] = self._open_gripper(snapshot)
         if self.release == 'opening':
             result['warning'] = 'Opening the gripper; holding'
         elif self.release == 'done':
             result['warning'] = f'{self.held} released; steer away to raise the open hand; B continues'
-        elif result['phase'] == 'insert':
+        elif result['phase'] in ('insert', 'pour'):
             result['warning'] += '; A opens the gripper'
         self.controller.phase = result['phase']
         self.insertion_message = result['warning']
@@ -411,24 +442,25 @@ class InsertionExperiment(Experiment):
                 outlines.append(track.value['center']+track.value['radius_m']*np.column_stack(
                     (np.cos(angle), np.sin(angle), np.zeros(25))))
                 markers.append((name+' opening', track.value['center']))
-        tubes = {name: (tube['tip'], tube['top']) for name, tube in self.tubes.items()}
+        tubes = {name: object_points(tube) for name, tube in self.tubes.items()}
         if self.insertion is not None:
             tubes = {self.held: (tubes[self.held] if self.release else
                                  self.insertion.held_endpoints(self.pose_history[-1][1]))}
         for name, ends in tubes.items():
-            outlines.append(ends)
-            markers += [(name+' tip', ends[0]), (name+' top', ends[1])]
+            outlines.append([ends[1], ends[0], *ends[2:]])
+            markers += ([(name+' spout', ends[0])] if len(ends) == 3 else
+                        [(name+' tip', ends[0]), (name+' top', ends[1])])
         value.update(markers=markers, outlines=outlines)
         if self.stage == 'grasp':
             if self.result.get('phase') == 'grasp_complete':
-                value['status'] = ('Grasp action finished; next VLM stage: insert' if 'insert' in self.plan_stages
+                value['status'] = (f'Grasp action finished; next VLM stage: {self.plan_stages[1]}' if self.acting
                                    else 'VLM pick stage complete; human judges grasp; B recomputes grasps')
             value['controls'] = 'Stick move | A grasp | B refresh grasps | Q/Esc exit'
         else:
             value.update(grasps=(), ids=(), points=np.empty((0, 3)), confidence=None,
                          selected=None, locked=None, phase=self.result.get('phase', self.stage),
                          status=self.result.get('warning') or self.insertion_message,
-                         controls='Stick: carry/insert/withdraw | A in insert: open gripper | '
+                         controls='Stick: carry/insert or pour/withdraw | A in insert or pour: open gripper | '
                                   'B: recompute grasps | Q/Esc exit')
             if self.insertion is not None:
                 value.update(ids=[cup['object_name'] for cup in self.roles['cups']],

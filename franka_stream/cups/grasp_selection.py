@@ -179,8 +179,11 @@ def generation_masks(cloud, arrays, masks):
 
 
 def select_grasps(rows, arrays, masks, ids, points, validator, object_names=None,
-                  min_pregrasp_xy_m=.02, diagnostics=None):
+                  min_pregrasp_xy_m=.02, diagnostics=None, max_distance_m=None):
     """Select one feasible grasp per cup, retaining original IDs and source geometry.
+
+    ``max_distance_m`` keeps grasps near the keypoint, for an object that must be
+    held at one part.
 
     validator(center_base, rotation_base, width_m, depth_m) returns a mapping with
     pregrasp_pose_world and close_pose_world (xyz + xyzw, each length 7), and may
@@ -193,7 +196,7 @@ def select_grasps(rows, arrays, masks, ids, points, validator, object_names=None
                            backtracking_started=False, selected_indices=[])
     try:
         result = _select_grasps(rows, arrays, masks, ids, points, validator, object_names,
-                                min_pregrasp_xy_m, diagnostics)
+                                min_pregrasp_xy_m, diagnostics, max_distance_m)
     except Exception as error:
         if diagnostics is not None:
             diagnostics.update(status="error", error=dict(type=type(error).__name__, message=str(error)))
@@ -204,7 +207,7 @@ def select_grasps(rows, arrays, masks, ids, points, validator, object_names=None
 
 
 def _select_grasps(rows, arrays, masks, ids, points, validator, object_names,
-                   min_pregrasp_xy_m, diagnostics):
+                   min_pregrasp_xy_m, diagnostics, max_distance_m):
     original_masks = masks
     depth, k, transform, masks = _inputs(arrays, masks)
     rows = np.asarray(rows, dtype=float)
@@ -244,6 +247,10 @@ def _select_grasps(rows, arrays, masks, ids, points, validator, object_names,
         if not len(indices):
             raise NoFeasibleGraspError(f"No candidate seed lies on measured visible surface of {name}")
         distances = np.linalg.norm(centers[indices] - point, axis=1)
+        if max_distance_m is not None:
+            indices, distances = indices[distances <= max_distance_m], distances[distances <= max_distance_m]
+            if not len(indices):
+                raise NoFeasibleGraspError(f"No candidate within {max_distance_m*100:g} cm of the point to hold on {name}")
         ordered.append(indices[np.argsort(distances, kind="stable")])
     validated, rejected = {}, {}
 

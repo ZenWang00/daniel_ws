@@ -1,4 +1,4 @@
-"""Measure a standing cup's opening and a tube's axis from whole silhouettes.
+"""Measure a cup's opening, a tube's axis and a standing vessel from whole silhouettes.
 
 A few surface keypoints do not give either: a point on the far rim often reads
 the depth of the table behind it, and a point near a tube's end lies short of
@@ -21,6 +21,9 @@ BELOW_RIM_M = .006
 WALL_TOLERANCE_M = .008
 _TRIALS = 600
 _SLICE_PX = 4.
+_SPOUT_PX = 6.
+# A vessel's directions are kept as points this far from its spout.
+VESSEL_AXIS_M = .1
 
 
 def _rays(columns, rows, intrinsic, pose):
@@ -245,6 +248,34 @@ def measure_tube(mask, depth, intrinsic, camera_pose, tip, top):
     behind = rays.mean(axis=0)-(rays.mean(axis=0) @ axis)*axis
     surface += radius*behind/np.linalg.norm(behind)
     return dict(tip=surface[0], top=surface[1], radius_m=radius, tip_radius_m=tip_radius, length_m=float(length))
+
+
+def measure_vessel(mask, depth, intrinsic, camera_pose, spout, back, grip):
+    """Spout, pouring direction and height of a vessel that stands on the table.
+
+    ``spout`` and ``back`` are keypoints on its spout and handle, ``grip`` is where
+    it will be held. Standing makes its up direction vertical. The spout's distance
+    is the median around it, because one pixel at an edge can read the table behind.
+    ``length_m`` is the height of the spout above the lowest visible point.
+    """
+    pose = np.asarray(camera_pose, dtype=float)
+    spout, back, grip = (np.asarray(value, dtype=float) for value in (spout, back, grip))
+    rows, columns = np.nonzero(mask)
+    pixel = _pixels(spout[None], intrinsic, pose)[0]
+    read = depth[rows, columns]
+    valid = np.isfinite(read) & (read > 0.)
+    near = valid & (np.hypot(columns-pixel[0], rows-pixel[1]) < _SPOUT_PX)
+    if np.count_nonzero(valid) < 100 or np.count_nonzero(near) < 10:
+        raise ValueError('Vessel or its spout is not visible enough to measure')
+    spout = pose[:3, 3]+_rays(pixel[:1], pixel[1:], intrinsic, pose)[0]*np.median(read[near])
+    surface = pose[:3, 3]+_rays(columns[valid], rows[valid], intrinsic, pose)*read[valid, None]
+    height = float(spout[2]-np.percentile(surface[:, 2], 1))
+    forward = (spout-back)*[1., 1., 0.]
+    reach = np.linalg.norm(forward)
+    if height < .02 or reach < .03:
+        raise ValueError('Spout and handle do not give a pouring direction')
+    return dict(tip=spout, top=spout+[0., 0., VESSEL_AXIS_M], ahead=spout+forward/reach*VESSEL_AXIS_M,
+                grip=grip, length_m=height)
 
 
 def _robust_line(x, y, tolerance):

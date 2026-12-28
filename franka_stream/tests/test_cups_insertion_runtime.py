@@ -799,3 +799,92 @@ def test_the_only_tube_can_be_grasped_again_after_its_release(experiment):
         assert exp.request_replan(snapshot(now[0], pose[0]), opened)
     assert exp.names == ['tube_01'] and exp.tubes['tube_01']['source'] == 'released_by_operator'
     assert 'ends_in_ee_m' not in exp.tubes['tube_01']
+
+
+POT = dict(tip=[.52, 0., .10], top=[.52, 0., .20], ahead=[.62, 0., .10], grip=[.4, 0., .08], length_m=.1)
+MUG = dict(CUP, center=[.6, .15, .10], floor_z=.03)
+SECOND_MUG = dict(CUP, center=[.6, -.15, .12], floor_z=.03)
+
+
+def with_a_pot(exp):
+    """The same scene, but the plan pours from a pot held by its handle."""
+    exp.roles.update(stages=['pick', 'pour'], tubes=[dict(
+        object_name='vessel_01', mask_id=10, weight=1., grasp_keypoint_id=2, axis_from_keypoint_id=1,
+        axis_toward_tip_keypoint_id=0, tip_keypoint_id=0, top_keypoint_id=1, back_keypoint_id=2)])
+    exp.roles['cups'].append(dict(object_name='cup_02', mask_id=30, mouth_keypoint_ids=[7], weight=1.))
+    exp.plan_stages, exp.names = ['pick', 'pour'], ['vessel_01']
+    exp.tubes, exp.tube_views, exp.cup_tracks = {}, {}, {}
+    exp.controller.grasps[0]['object_name'] = exp.grasps[0]['object_name'] = 'vessel_01'
+    for i in range(5):
+        sample = bound_sample(20+i, 99.+.1*i, tube=POT, cup=MUG)
+        sample['shapes']['cups']['30'] = deepcopy(SECOND_MUG)
+        tracked(exp, sample)
+    with patch.object(Experiment, 'plan_initial_grasps'):
+        exp.plan_initial_grasps()
+
+
+def test_worker_measures_the_spout_direction_and_handle_of_a_vessel(experiment):
+    with_a_pot(experiment)
+    assert experiment.measured_shapes() == dict(
+        tubes=[dict(mask_id=10, vessel_ids=[0, 2, 2])], cup_mask_ids=[20, 30])
+
+
+def test_whole_pour_from_closing_to_the_cup_and_back(experiment):
+    exp = experiment
+    with_a_pot(exp)
+    # The hand closes a little beside the handle: closing brings the pot along.
+    closure = np.array([.4, .01, .08, 0., 0., 0., 1.])
+    result, now, phases = close_gripper(exp, closure), 100., []
+    exp.pad.gate = Mock()
+    spout = exp.insertion.held_endpoints(closure)
+    np.testing.assert_allclose(spout, np.add([POT['tip'], POT['top'], POT['ahead']], [0., .01, 0.]), atol=1e-9)
+
+    def tick(stick, a=False):
+        nonlocal result, now
+        now += .02
+        with patch('cups.insertion_runtime.time.monotonic', return_value=now):
+            result = exp.compute_target(dict(input_state(), stick=stick, a_pressed=a),
+                                        snapshot(now, result['pose']), None, .02)
+        exp.result = result
+        if not phases or phases[-1] != result['phase']:
+            phases.append(result['phase'])
+
+    while exp.insertion.core is None:
+        tick(np.zeros(2))
+    height = SECOND_MUG['center'][2]+.05+POT['length_m']  # The bottom clears the highest rim.
+    for goal, poured in ((MUG['center'][:2], True), ([.5, 0.], False), (SECOND_MUG['center'][:2], True)):
+        while np.linalg.norm(goal-exp.insertion.core.u) > 3e-4:
+            error = goal-exp.insertion.core.u
+            tick(exp.insertion.core.table_mapping.T @ error/max(np.linalg.norm(error), .01*.02))
+        tip, top, ahead = exp.insertion.held_endpoints(result['pose'])
+        assert tip[2] == pytest.approx(height, abs=1e-3)
+        tilt = np.degrees(np.arccos((top-tip)[2]/.1))
+        assert tilt == pytest.approx(94. if poured else 0., abs=.5)
+        if poured:
+            np.testing.assert_allclose(tip[:2], goal, atol=1e-3)
+            assert (ahead-tip)[2] < -.099  # The spout points down.
+    assert phases == ['lift', 'transit', 'pour', 'transit', 'pour'] or phases == [
+        'lift', 'upright', 'transit', 'pour', 'transit', 'pour']
+    exp.pose_history.append((now, np.array(result['pose'])))
+    state = exp.display_state()
+    assert state['selected'] == 1 and 'Pouring into cup_02' in state['status']
+    assert 'vessel_01 spout' in dict(state['markers'])
+    exp.robot.gripper_start.assert_not_called()
+    # As in the insert stage, A opens the hand.
+    tick(np.zeros(2), a=True)
+    assert result['gripper'] == dict(kind='open', width=.08) and result['phase'] == 'pour'
+
+
+def test_handle_grasps_are_rated_by_the_whole_pour(experiment):
+    exp = experiment
+    assert exp.grasp_rules(dict(names=['tube_01']), snapshot()) == (None, {})
+    with_a_pot(exp)
+    rate, options = exp.grasp_rules(dict(names=['vessel_01']), snapshot())
+    assert options == dict(max_distance_m=.04)
+    with patch('cups.insertion_runtime.pour_margin', return_value=.3) as margin:
+        assert rate(POSE, np.arange(7.)) == .3
+    joints, pose, _, spout, ahead, height, mouths = margin.call_args.args[:7]
+    np.testing.assert_allclose(joints, [0., 1., 0., 3., 4., 5., 6.])  # Joint 3 stays where the arm has it.
+    np.testing.assert_allclose([spout, ahead], [POT['tip'], POT['ahead']])
+    assert height == pytest.approx(SECOND_MUG['center'][2]+.05+POT['length_m'])
+    np.testing.assert_allclose(mouths, [MUG['center'], SECOND_MUG['center']])

@@ -266,17 +266,36 @@ class CompilePlanTest(unittest.TestCase):
     def test_valid_plans_beyond_this_robot_are_named_not_executed(self):
         proposal, roles, _ = fixture()
         base = plan_from_roles(roles)
-        pour = copy.deepcopy(base)
-        pour["subtasks"][1].update(goal_point="above", goal_axis="tilted")
-        pour["subtasks"][0]["candidates"][0]["front_axis"] = [0, 2]
+        level = copy.deepcopy(base)
+        level["subtasks"][1]["goal_point"] = "above"
         place = copy.deepcopy(base)
         place["subtasks"][1]["goal_point"] = "on"
         longer = copy.deepcopy(base)
         longer["subtasks"].append(copy.deepcopy(base["subtasks"][1]))
-        for plan, reason in ((pour, r"goal above \+ tilted"), (place, r"goal on \+ upright"),
+        for plan, reason in ((level, r"goal above \+ upright"), (place, r"goal on \+ upright"),
                              (longer, "grasp -> interact -> interact")):
             with self.subTest(reason=reason), \
                     self.assertRaisesRegex(ValueError, "cannot execute it yet: .*" + reason):
+                semantic.compile_plan(plan, proposal)
+
+    def test_pouring_binds_the_spout_and_the_point_behind_it(self):
+        proposal, roles, _ = fixture(2)
+        plan = plan_from_roles(roles)
+        plan["subtasks"][1].update(goal_point="above", goal_axis="tilted")
+        vessel = plan["subtasks"][0]["candidates"][0]
+        with self.assertRaisesRegex(ValueError, "needs a front_axis"):
+            semantic.compile_plan(plan, proposal)
+        # The spout may also be the upper point of up_axis.
+        vessel.update(grasp_point=2, moving_point=0, up_axis=[1, 0], front_axis=[2, 0])
+        result = semantic.compile_plan(plan, proposal)
+        self.assertEqual(result["stages"], ["pick", "pour"])
+        tube, = result["tubes"]
+        self.assertEqual((tube["object_name"], tube["tip_keypoint_id"], tube["back_keypoint_id"]), ("vessel_01", 0, 2))
+        self.assertEqual(result["ids"][:3], [2, 0, 1])
+        self.assertEqual([cup["object_name"] for cup in result["cups"]], ["cup_01", "cup_02"])
+        for front, reason in (([3, 0], "ownership"), ([0, 2], "behind it")):
+            vessel["front_axis"] = front
+            with self.subTest(front=front), self.assertRaisesRegex(ValueError, reason):
                 semantic.compile_plan(plan, proposal)
 
     def test_every_object_that_fits_the_task_stays_a_candidate_to_grasp(self):

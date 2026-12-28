@@ -93,6 +93,39 @@ class VisionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "once"):
             worker("segment", *frame(3))
 
+    def test_measures_a_vessel_from_its_spout_back_and_handle_keypoints(self):
+        from test_cups_silhouette import INTRINSIC, POT_KEYPOINTS, SHAPE, pot_view
+        body, depth, pose = pot_view()
+
+        class Scene(Models):
+            points = POT_KEYPOINTS.copy()
+
+            def propose(self, frame, selected_mask_ids):
+                return dict(super().propose(frame, selected_mask_ids), mask_members={2: [5, 6, 7]})
+
+            def track(self, frame):
+                return dict(frame_id=frame["frame_id"], captured_at=frame["captured_at"], ids=self.ids,
+                            points=self.points.copy(), masks=np.stack([body]*3), labels=body.astype(np.uint8))
+
+        worker = VisionWorker(Scene)
+        metadata, _ = worker("segment", dict(frame_id=1, captured_at=1.), dict(
+            rgb=np.zeros((*SHAPE, 3), np.uint8), depth=depth, intrinsic=INTRINSIC, T_base_camera=pose))
+        worker("propose", dict({key: metadata[key] for key in ("frame_id", "captured_at", "frame_sha256")},
+                               selected_mask_ids=[2]), {})
+        request = dict(frame_id=1, ids=[5, 6, 7], mask_ids=[2, 2, 2])
+        with self.assertRaisesRegex(ValueError, "among the tracked"):
+            worker("initialize", dict(request, shapes=dict(tubes=[dict(mask_id=2, vessel_ids=[5, 6, 9])],
+                                                           cup_mask_ids=[])), {})
+        payload, _ = worker("initialize", dict(request, shapes=dict(tubes=[dict(mask_id=2, vessel_ids=[5, 6, 7])],
+                                                                    cup_mask_ids=[])), {})
+        vessel = payload["shapes"]["tubes"]["2"]
+        np.testing.assert_allclose(np.subtract(vessel["ahead"], vessel["tip"]), [.1, 0., 0.], atol=.01)
+        np.testing.assert_allclose(vessel["grip"], POT_KEYPOINTS[2])
+        Scene.points[0] = np.nan
+        payload, _ = worker("track", dict(frame_id=2, captured_at=2.), dict(
+            rgb=np.zeros((*SHAPE, 3), np.uint8), depth=depth, intrinsic=INTRINSIC, T_base_camera=pose))
+        self.assertIn("not visible", payload["shapes"]["tubes"]["2"]["error"])
+
     def test_measures_the_named_objects_in_every_frame_and_reports_failures(self):
         from test_cups_silhouette import INTRINSIC, SHAPE, cup_view, tube_view
         cup, cup_depth, pose = cup_view()

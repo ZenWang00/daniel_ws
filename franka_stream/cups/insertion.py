@@ -1,9 +1,13 @@
-"""Carry a held tube and insert it into a cup with the paper's rules.
+"""Carry a held object and insert it into a cup or pour from it with the paper's rules.
 
-After the hand closes, the wrist rises and turns the tube upright by itself. The
-stick then drives the paper's law (``insertion_law.py``). The tube's place in the
-hand is recorded when it stands upright, as in the paper's Eq. (3), and from then
-on measured wrist poses alone say where its tip is.
+After the hand closes, the wrist rises and turns the object upright by itself. The
+stick then drives the paper's law (``insertion_law.py`` for a tube, ``pouring_law.py``
+for a vessel). The object's place in the hand is recorded when it stands upright, as
+in the paper's Eq. (3), and from then on measured wrist poses alone say where its tip
+or spout is.
+
+A tube is described by its two ends. A vessel is described by its spout, a point
+straight above it and a point ahead of it in the pouring direction.
 """
 from copy import deepcopy
 from collections import deque
@@ -13,6 +17,7 @@ from scipy.spatial.transform import Rotation
 
 from .hand_turn import turn_step
 from .insertion_law import FLOOR_GAP_M, InsertionLaw, opening_scales
+from .pouring_law import PourLaw, pour_scales
 
 DEFAULT_INSERTION_SPEED = .005
 # Transit height: the upright tip above the highest opening (paper: z0 above obstacles).
@@ -29,6 +34,13 @@ READY_POSITION_TOLERANCE_M, READY_ANGLE_TOLERANCE_RAD = .005, np.deg2rad(2.)
 HELD_LENGTH_TOLERANCE_M, HELD_ANGLE_TOLERANCE_RAD = .015, np.deg2rad(15.)
 HELD_VIEWS = 5
 CONTROLLER = "ReKepLab/ReKep/tulip_control.py:TulipControl"
+POUR_CONTROLLER = "ReKepLab/ReKep/pour_control.py:PourControl"
+POINTS = ("tip", "top", "ahead")
+
+
+def object_points(item):
+    """Tip and top of a tube; spout, above and ahead of a vessel."""
+    return np.array([item[key] for key in POINTS if key in item], dtype=float)
 
 
 def _pose(value):
@@ -63,12 +75,16 @@ def seat_in_pads(points, tip, top, pads, jaw):
     return pivot-((pivot-pads) @ jaw)*jaw+Rotation.from_rotvec(turn).apply(points-pivot)
 
 
-def check_openings(openings, tube_radius):
+def check_openings(openings, tube):
     """Raise if the paper's Table II and Eq. (7) have no solution for a cup."""
     transit = max(item['center'][2] for item in openings.values())+TRANSIT_MARGIN_M
     for name, item in openings.items():
         try:
-            opening_scales(item['radius_m'], tube_radius, transit, item['center'][2], item['floor_z']+FLOOR_GAP_M)
+            if 'ahead' in tube:
+                pour_scales(item['radius_m'])
+            else:
+                opening_scales(item['radius_m'], tube['tip_radius_m'], transit, item['center'][2],
+                               item['floor_z']+FLOOR_GAP_M)
         except ValueError as error:
             raise ValueError(f'{name}: {error}') from error
 
@@ -81,16 +97,16 @@ def build_scene(cups, openings, tube, measured_pose, camera_right, pads, jaw):
     """
     pose = _pose(measured_pose)
     inverse = Rotation.from_quat(pose[3:]).inv()
-    ends = np.array([tube['tip'], tube['top']], dtype=float)
-    if ends.shape != (2, 3) or not np.isfinite(ends).all() or np.linalg.norm(ends[1]-ends[0]) < .02:
+    ends, pouring = object_points(tube), 'ahead' in tube
+    if ends.shape != (2+pouring, 3) or not np.isfinite(ends).all() or np.linalg.norm(ends[1]-ends[0]) < .02:
         raise ValueError('Insertion needs both measured tube ends')
     if not cups:
         raise ValueError('At least one insertion target is required')
     return dict(
-        controller=CONTROLLER, tcp_pose=pose.tolist(),
+        controller=POUR_CONTROLLER if pouring else CONTROLLER, tcp_pose=pose.tolist(),
         camera_right_world=np.asarray(camera_right, dtype=float).tolist(),
-        tube=dict(ends_in_ee_m=inverse.apply(ends-pose[:3]).tolist(), length_m=float(tube['length_m']),
-                  radius_m=float(tube['radius_m']), tip_radius_m=float(tube['tip_radius_m'])),
+        tube=dict(ends_in_ee_m=inverse.apply(ends-pose[:3]).tolist(),
+                  **{key: float(tube[key]) for key in ('length_m', 'radius_m', 'tip_radius_m') if key in tube}),
         pads_in_ee_m=inverse.apply(np.asarray(pads)-pose[:3]).tolist(),
         jaw_in_ee=inverse.apply(np.asarray(jaw)).tolist(),
         cups=[dict(object_name=cup['object_name'], mask_id=cup['mask_id'], weight=float(cup['weight']),
@@ -98,6 +114,11 @@ def build_scene(cups, openings, tube, measured_pose, camera_right, pads, jaw):
               for cup in cups],
         transit_margin_m=TRANSIT_MARGIN_M, floor_gap_m=FLOOR_GAP_M,
         grasp_verification='operator_observation', grasp_release_automatic=False)
+
+
+def transit_margin(tube, pouring):
+    """Height of the tip or spout above the highest rim while carrying."""
+    return TRANSIT_MARGIN_M+(tube['length_m'] if pouring else 0.)
 
 
 def _stand_up(rotation, local_ends):
@@ -118,11 +139,14 @@ def _pose_error(measured, target):
 
 class InsertionControl:
     def __init__(self, scene, lower, upper, speed=DEFAULT_INSERTION_SPEED):
-        if scene.get('controller') != CONTROLLER:
+        if scene.get('controller') not in (CONTROLLER, POUR_CONTROLLER):
             raise ValueError('Insertion scene must identify the paper controller')
         if not np.isfinite(speed) or not 0. < speed <= .14:
             raise ValueError('Insertion cursor speed must be in (0, .14] m/s')
         self.scene = deepcopy(scene)
+        self.pouring = scene['controller'] == POUR_CONTROLLER
+        # A vessel hangs below its spout, so the spout passes that much higher over the rims.
+        self.transit_margin = transit_margin(scene['tube'], self.pouring)
         self.lower, self.upper, self.speed = np.array(lower, dtype=float), np.array(upper, dtype=float), float(speed)
         self.openings = [cup['opening'] for cup in self.scene['cups']]
         self.local_ends = np.array(scene['tube']['ends_in_ee_m'], dtype=float)
@@ -138,7 +162,7 @@ class InsertionControl:
 
     @property
     def phase(self):
-        return self.ready_stage or ('insert' if self.core.locked else 'transit')
+        return self.ready_stage or (('pour' if self.pouring else 'insert') if self.core.locked else 'transit')
 
     @property
     def mouths(self):
@@ -167,7 +191,7 @@ class InsertionControl:
         ``wrist_pose`` is the measured pose at the image's capture time. Returns
         whether the view was used.
         """
-        if self.ready_stage is None:
+        if self.ready_stage is None or self.pouring:
             return False
         wrist = _pose(wrist_pose)
         ends = Rotation.from_quat(wrist[3:]).inv().apply(np.array([tube['tip'], tube['top']])-wrist[:3])
@@ -194,7 +218,7 @@ class InsertionControl:
         lag, lag_angle = _pose_error(measured, command)
         following = lag <= READY_LEAD_M and lag_angle <= READY_LEAD_RAD
         tip_offset = (Rotation.from_rotvec(turn)*rotation).apply(self.local_ends[0])[2]
-        goal = self.mouths[:, 2].max()+TRANSIT_MARGIN_M-tip_offset
+        goal = self.mouths[:, 2].max()+self.transit_margin-tip_offset
         if self.ready_stage == 'lift':
             if goal > self.upper[2]:
                 return 'Transit height is outside the workspace; holding. B recomputes grasps'
@@ -210,13 +234,15 @@ class InsertionControl:
             step = Rotation.from_rotvec(turn*min(1., READY_TURN_SPEED*dt/angle))
             command[3:] = (step*rotation).as_quat()
         if angle <= np.deg2rad(.5) and lag <= READY_POSITION_TOLERANCE_M and lag_angle <= READY_ANGLE_TOLERANCE_RAD:
-            tip, top = self.held_endpoints(measured)
-            self.core = InsertionLaw(
-                tip, top, measured, command, self.openings, [cup['weight'] for cup in self.scene['cups']],
-                self.scene['camera_right_world'], self.lower, self.upper, speed=self.speed,
-                transit_margin=TRANSIT_MARGIN_M, tube_radius=self.scene['tube']['tip_radius_m'])
+            law, options = ((PourLaw, dict(height=self.transit_margin)) if self.pouring else
+                            (InsertionLaw, dict(transit_margin=self.transit_margin,
+                                                tube_radius=self.scene['tube']['tip_radius_m'])))
+            self.core = law(
+                *self.held_endpoints(measured), measured, command, self.openings,
+                [cup['weight'] for cup in self.scene['cups']], self.scene['camera_right_world'],
+                self.lower, self.upper, speed=self.speed, **options)
             self.ready_stage = None
-            return 'Tube upright at transit height; center stick, then steer'
+            return 'Upright at transit height; center stick, then steer'
         return 'Automatic turn to upright; B stops'
 
     def _steer(self, stick, dt, measured, joints, flange_to_ee):
@@ -237,6 +263,8 @@ class InsertionControl:
         name = self.scene['cups'][self.core.active]['object_name']
         if not self.core.locked:
             return f'Steer to {name}; B recomputes grasps'
+        if self.pouring:
+            return f'Pouring into {name}: tilted {np.degrees(self.core.commanded_tilt_rad):.0f} deg; steer away to stop'
         return f'Inserting into {name}: {self.core.alpha:.0%} of the way down; steer away to withdraw'
 
     def step(self, stick, dt, measured_pose, *, openings=None, joints=None, flange_to_ee=None):

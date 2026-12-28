@@ -314,13 +314,19 @@ class Experiment:
         if diagnostics is not None:
             from .grasp_diagnostics import json_safe
             diagnostics['robot_snapshot'] = json_safe(snapshot)
+        rate, selection = self.grasp_rules(sample, snapshot)
         validator = Validator(snapshot, self.bounds_min, self.bounds_max)
+        validator.rate = rate
         if diagnostics is not None:
             diagnostics['validator_urdf_sha256'] = validator.urdf_sha256
         grasps = select_grasps(rows, sample['frame']['arrays'], sample['masks'], sample.get('ids', self.ids),
                               sample['points'], validator, object_names=sample.get('names', self.names),
-                              diagnostics=diagnostics)
+                              diagnostics=diagnostics, **selection)
         return grasps
+
+    def grasp_rules(self, sample, snapshot):
+        """An extra rating of feasible hand poses and extra selection options; none by default."""
+        return None, {}
 
     def prepare_detected(self, sample, detected, ids=None, names=None, check_only=False):
         """Persist matching/validation evidence on the existing preparation thread."""

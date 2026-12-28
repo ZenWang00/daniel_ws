@@ -62,6 +62,9 @@ def hand_grasp_poses(center, rotation, depth, flange_to_tcp, flange_to_ee, pregr
 
 
 class Validator:
+    # Optional: maps a feasible hand pose and its joints to a score, or raises InvalidGrasp.
+    rate = None
+
     def __init__(self, snapshot, bounds_min, bounds_max, urdf=None):
         import pinocchio as pin
         self.pin = pin
@@ -207,7 +210,7 @@ class Validator:
         return float(min(min(q-lower, upper-q) for q in angles))
 
     def __call__(self, center_base, rotation_base, width_m, depth_m):
-        """Check the grasp and its half turn; keep the one with more joint 7 travel left.
+        """Check the grasp and its half turn; keep the better rated one, by default for joint 7 travel left.
 
         Exchanging the two identical fingers is the same grasp. It moves joint 7 by
         half a turn and leaves the other joints alone, so whenever one version sits
@@ -220,6 +223,8 @@ class Validator:
             try:
                 pre, close = self.grasp_poses(center_base, rotation, depth_m)
                 report = self.validate(width_m, pre, close)
+                if self.rate is not None:
+                    report = dict(report, rating=self.rate(close, report["closure"]["q"]))
             except InvalidGrasp as exc:
                 errors.append(exc)
                 continue
@@ -228,7 +233,8 @@ class Validator:
         if not options:
             reasons = list(dict.fromkeys(map(str, errors)))
             raise InvalidGraspError("; half turn: ".join(reasons)) from errors[0]
-        best = max(options, key=lambda option: option["validation"]["joint7_margin_rad"])
+        best = max(options, key=lambda option: option["validation"].get(
+            "rating", option["validation"]["joint7_margin_rad"]))
         best["validation"]["other_joint7_margin_rad"] = next(
             (option["validation"]["joint7_margin_rad"] for option in options if option is not best), None)
         return best

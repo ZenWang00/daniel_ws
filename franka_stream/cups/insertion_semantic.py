@@ -98,6 +98,8 @@ Task: "{instruction}"
 """
 GOAL_POINTS = ("inside", "on", "above")
 GOAL_AXES = ("upright", "tilted")
+# Goals that the robot can execute, with the runtime's stage name.
+STAGES = {("inside", "upright"): "insert", ("above", "tilted"): "pour"}
 GRASP_FIELDS = {"object", "weight", "grasp_point", "moving_point", "up_axis", "front_axis"}
 TARGET_FIELDS = {"object", "weight", "target_points"}
 
@@ -156,6 +158,8 @@ def validate_geometry_roles(value, proposal, *, require_cups=True):
     Any number of tubes to grasp and of cups is possible. Multiple selected
     points intentionally share the same physical-object mask. Tube roles may
     reuse an observed point; different objects cannot share points or masks.
+    ``back_keypoint_id`` marks a vessel to pour from: its tip is the spout, and
+    the direction from the back point to the spout goes down when pouring.
     """
     if not isinstance(value, dict) or set(value) != {"status", "tubes", "cups", "note"}:
         raise ValueError("Unexpected insertion semantic response fields")
@@ -200,7 +204,8 @@ def validate_geometry_roles(value, proposal, *, require_cups=True):
         raise ValueError("At least one tube with grasp and axis roles is required")
     selected_tubes = []
     for tube in tubes:
-        if not isinstance(tube, dict) or set(tube) != {"mask_id", "weight", *tube_keys, *endpoint_keys}:
+        if (not isinstance(tube, dict)
+                or set(tube)-{"back_keypoint_id"} != {"mask_id", "weight", *tube_keys, *endpoint_keys}):
             raise ValueError("A tube requires mask_id, weight, grasp, axis and end roles")
         keys = [tube[role] for role in tube_keys]
         world = [owned_point(key, tube["mask_id"]) for key in keys]
@@ -210,7 +215,12 @@ def validate_geometry_roles(value, proposal, *, require_cups=True):
             if tube[role] is not None:
                 owned_point(tube[role], tube["mask_id"])
                 keys.append(tube[role])
-        if tube["tip_keypoint_id"] is not None and tube["tip_keypoint_id"] == tube["top_keypoint_id"]:
+        if "back_keypoint_id" in tube:
+            owned_point(tube["back_keypoint_id"], tube["mask_id"])
+            keys.append(tube["back_keypoint_id"])
+            if tube["tip_keypoint_id"] in (None, tube["back_keypoint_id"]):
+                raise ValueError("A vessel requires a spout and another point behind it")
+        elif tube["tip_keypoint_id"] is not None and tube["tip_keypoint_id"] == tube["top_keypoint_id"]:
             raise ValueError("Opposite tube endpoint references must use distinct keypoints")
         claim(tube, keys)
         selected_tubes.append(dict(tube, weight=float(tube["weight"])))
@@ -233,10 +243,11 @@ def validate_geometry_roles(value, proposal, *, require_cups=True):
     for mask in set(owners.values()):
         if any(key in members[mask] and owner != mask for key, owner in owners.items()):
             raise ValueError("Selected object masks contain another object's selected keypoint")
-    _order_and_normalize(selected_tubes, "tube", lambda tube: points[tube["grasp_keypoint_id"]]["pixel_rc"])
+    vessels = any("back_keypoint_id" in tube for tube in selected_tubes)
+    _order_and_normalize(selected_tubes, "vessel" if vessels else "tube", lambda tube: points[tube["grasp_keypoint_id"]]["pixel_rc"])
     _order_and_normalize(selected_cups, "cup", lambda cup: np.mean(
         [points[key]["pixel_rc"] for key in cup["mouth_keypoint_ids"]], axis=0))
-    ids = [tube[role] for tube in selected_tubes for role in (*tube_keys, *endpoint_keys)]
+    ids = [tube.get(role) for tube in selected_tubes for role in (*tube_keys, *endpoint_keys, "back_keypoint_id")]
     ids += [key for cup in selected_cups for key in cup["mouth_keypoint_ids"]]
     ids = list(dict.fromkeys(key for key in ids if key is not None))
     return dict(tubes=selected_tubes, cups=selected_cups, ids=ids, mask_ids=[owners[key] for key in ids])
@@ -279,13 +290,13 @@ def _check_subtasks(subtasks):
 
 
 def _check_executable(subtasks):
-    """What the real robot can do today: grasp an object, then put it upright into a target."""
+    """What the real robot can do today: grasp an object, then insert it upright or pour from it."""
     reasons = []
     kinds = [subtask["type"] for subtask in subtasks]
     if kinds not in (["grasp"], ["grasp", "interact"]):
         reasons.append("subtask order " + " -> ".join(kinds))
     for subtask in subtasks:
-        if subtask["type"] == "interact" and (subtask["goal_point"], subtask["goal_axis"]) != ("inside", "upright"):
+        if subtask["type"] == "interact" and (subtask["goal_point"], subtask["goal_axis"]) not in STAGES:
             reasons.append(f"goal {subtask['goal_point']} + {subtask['goal_axis']}")
     if reasons:
         raise ValueError("The plan is valid, but this robot cannot execute it yet: " + "; ".join(reasons))
@@ -294,8 +305,8 @@ def _check_executable(subtasks):
 def compile_plan(value, proposal):
     """Check the model's subtasks and bind them to the grasp and insertion stages.
 
-    ``stages`` keeps the runtime's names: a grasp runs as ``pick`` and an upright
-    goal inside a target as ``insert``.
+    ``stages`` keeps the runtime's names: a grasp runs as ``pick``, an upright goal
+    inside a target as ``insert`` and a tilted goal above it as ``pour``.
     """
     _exact_fields(value, {"status", "subtasks", "note"}, "plan")
     if not isinstance(value["note"], str):
@@ -306,20 +317,25 @@ def compile_plan(value, proposal):
     _check_subtasks(subtasks)
     _check_executable(subtasks)
     members = {int(mask): set(keys) for mask, keys in proposal["mask_members"].items()}
+    stages = ["pick", *(STAGES[subtask["goal_point"], subtask["goal_axis"]] for subtask in subtasks[1:])]
+    pouring = "pour" in stages
     tubes = []
     for held in subtasks[0]["candidates"]:
         low, high = held["up_axis"]
         moving = held["moving_point"] if len(subtasks) == 2 else None
         if len(subtasks) == 2 and moving is None:
             raise ValueError("The held object needs a moving_point to reach a goal")
-        if moving is not None and moving == high:
+        if pouring and held["front_axis"] is None:
+            raise ValueError("A vessel needs a front_axis to be tilted")
+        if not pouring and moving is not None and moving == high:
             raise ValueError("moving_point must lie at the lower end of up_axis to go into the target upright")
         if held["front_axis"] is not None and any(
                 type(key) is not int or key not in members.get(held["object"], ()) for key in held["front_axis"]):
             raise ValueError("Selected mask/keypoint is absent or has wrong ownership")
         tubes.append(dict(mask_id=held["object"], weight=held["weight"], grasp_keypoint_id=held["grasp_point"],
                           axis_from_keypoint_id=high, axis_toward_tip_keypoint_id=low,
-                          tip_keypoint_id=moving, top_keypoint_id=high))
+                          tip_keypoint_id=moving, top_keypoint_id=high,
+                          **({"back_keypoint_id": held["front_axis"][0]} if pouring else {})))
     cups = [dict(mask_id=target["object"], mouth_keypoint_ids=target["target_points"], weight=target["weight"])
             for subtask in subtasks[1:] for target in subtask["candidates"]]
     roles = validate_geometry_roles(dict(status="ok", tubes=tubes, cups=cups, note=value["note"]),
@@ -329,7 +345,7 @@ def compile_plan(value, proposal):
         total = sum(candidate["weight"] for candidate in subtask["candidates"])
         for candidate in subtask["candidates"]:
             candidate["weight"] /= total
-    return dict(roles, stages=["pick", "insert"][:len(subtasks)], plan=plan)
+    return dict(roles, stages=stages, plan=plan)
 
 
 def validate_insertion_roles(value, proposal):

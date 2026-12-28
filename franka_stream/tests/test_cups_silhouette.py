@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from cups.silhouette import WALL_M, BASE_M, OpeningTrack, measure_opening, measure_tube
+from cups.silhouette import WALL_M, BASE_M, OpeningTrack, _pixels, measure_opening, measure_tube, measure_vessel
 
 SHAPE = 360, 640
 INTRINSIC = np.array([[440., 0., 320.], [0., 440., 180.], [0., 0., 1.]])
@@ -173,3 +173,30 @@ def test_track_needs_agreeing_views_and_then_ignores_single_ones():
     for _ in range(4):
         assert not track.add(opening(.45))
     assert track.add(opening(.45)) and track.value['center'][0] == .45
+
+
+POT_KEYPOINTS = np.array([[.368, 0., .085], [.22, 0., .07], [.22, 0., .04]])  # Spout, back and handle.
+
+
+def pot_view():
+    """A pot body with a spout to the right and a handle to the left."""
+    body, body_depth, pose = tube_view((.30, 0., TABLE), (.30, 0., .09), radius=.035)
+    spout_mask, spout_depth, _ = tube_view((.33, 0., .07), (.37, 0., .08), radius=.006, pose=pose)
+    handle_mask, handle_depth, _ = tube_view((.22, 0., .02), (.22, 0., .08), radius=.008, pose=pose)
+    return body | spout_mask | handle_mask, np.minimum.reduce([body_depth, spout_depth, handle_depth]), pose
+
+
+def test_standing_vessel_gives_spout_direction_and_height_despite_a_bad_spout_pixel():
+    mask, depth, pose = pot_view()
+    spout, back, grip = POT_KEYPOINTS
+    column, row = np.rint(_pixels(spout[None], INTRINSIC, pose)[0]).astype(int)
+    depth[row, column] += .3  # The keypoint's own pixel reads the table behind.
+    vessel = measure_vessel(mask, depth, INTRINSIC, pose, spout, back, grip)
+    np.testing.assert_allclose(vessel['tip'], spout, atol=.008)
+    np.testing.assert_allclose(vessel['top']-vessel['tip'], [0., 0., .1], atol=1e-12)
+    np.testing.assert_allclose(vessel['ahead']-vessel['tip'], [.1, 0., 0.], atol=.006)
+    assert vessel['length_m'] == pytest.approx(vessel['tip'][2]-TABLE, abs=.008)
+    with pytest.raises(ValueError, match='pouring direction'):
+        measure_vessel(mask, depth, INTRINSIC, pose, spout, spout-[0., 0., .05], grip)
+    with pytest.raises(ValueError, match='not visible enough'):
+        measure_vessel(np.zeros_like(mask), depth, INTRINSIC, pose, spout, back, grip)

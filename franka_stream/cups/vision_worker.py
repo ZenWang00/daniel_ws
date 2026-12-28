@@ -5,7 +5,7 @@ import json
 
 import numpy as np
 
-from .silhouette import measure_opening, measure_tube
+from .silhouette import measure_opening, measure_tube, measure_vessel
 
 # The cup_pair_scene entry applies task_config(base, "cup_tray") in the original
 # master-thesis-workspace@7f1d398. Use its effective task values, not generic YAML.
@@ -170,7 +170,8 @@ class VisionWorker:
             if shapes is not None and (
                     any(mask not in masks for mask in [*(tube["mask_id"] for tube in shapes["tubes"]),
                                                        *shapes["cup_mask_ids"]])
-                    or any(key not in ids for tube in shapes["tubes"] for pair in tube["axis_ids"] for key in pair)):
+                    or any(key not in ids for tube in shapes["tubes"]
+                           for keys in tube.get("axis_ids") or [tube["vessel_ids"]] for key in keys)):
                 raise ValueError("Measured objects must be among the tracked masks and keypoints")
             self.measured = shapes
             self.object_ids = list(dict.fromkeys(masks))
@@ -230,7 +231,12 @@ class VisionWorker:
                 return dict(error="Shape measurement is not finite")
             return {key: np.asarray(value).tolist() for key, value in shape.items()}
 
-        def tube(mask_id, axis_ids):
+        def tube(mask_id, axis_ids=None, vessel_ids=None):
+            if vessel_ids is not None:
+                keypoints = points[[self.ids.index(key) for key in vessel_ids]]
+                if not np.isfinite(keypoints).all():
+                    return dict(error="Vessel keypoints are not visible")
+                return measure(measure_vessel, mask_id, *keypoints)
             pairs = [points[[self.ids.index(key) for key in pair]] for pair in axis_ids]
             ends = next((pair for pair in pairs if np.isfinite(pair).all()), None)
             if ends is None:

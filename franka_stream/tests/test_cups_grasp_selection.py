@@ -54,6 +54,14 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(grasps[0]["keypoint_index"], 43)
         self.assertEqual(grasps[0]["object_name"], "cup_01")
 
+    def test_grasps_far_from_the_part_to_hold_are_not_used(self):
+        arrays, masks = observation(), np.ones((1, 21, 61), dtype=bool)
+        rows = np.array([row(.1, .99), row(.03, .2)])
+        grasps = select_grasps(rows, arrays, masks, [43], [[0, 0, .5]], validator, max_distance_m=.04)
+        self.assertEqual(grasps[0]["selected_index"], 1)
+        with self.assertRaisesRegex(NoFeasibleGraspError, "within 2 cm of the point to hold"):
+            select_grasps(rows, arrays, masks, [43], [[0, 0, .5]], validator, max_distance_m=.02)
+
     def test_candidate_rejection_only_catches_declared_exception(self):
         arrays, masks = observation(), np.ones((1, 21, 61), dtype=bool)
         def reject_nearest(center, *args):
