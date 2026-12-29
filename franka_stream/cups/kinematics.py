@@ -14,7 +14,7 @@ from scipy.spatial.transform import Rotation
 
 # Observed on the real robot: for every grasp, the hand ends about this far too
 # deep along the approach. The closing pose stops short by it; the pregrasp stays.
-CLOSE_BACKOFF_M = .01
+CLOSE_BACKOFF_M = .02
 
 
 class InvalidGrasp(ValueError):

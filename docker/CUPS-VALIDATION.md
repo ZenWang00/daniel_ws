@@ -2,6 +2,11 @@
 
 日期：2026-12-18。算法基线：`master-thesis-workspace@7f1d398d5dffbc2bec3932f290ef6993c5c8617e`。
 
+## 2026-12-29：少走的距离由 1 cm 改为 2 cm
+
+按用户要求，`CLOSE_BACKOFF_M` 由 0.01 改为 0.02：手比之前少伸进 1 cm，最后一段由 6 cm 变为 5 cm。其他不变。
+只跑了离线测试，未运动机器人。
+
 ## 2026-12-28：可以倒水
 
 会话 `pgr0yu3q` 的模型计划是对的，但真机当时不执行 above + tilted，所以停止。现在接上了仿真的 `pour_control.py`
